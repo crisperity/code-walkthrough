@@ -18,6 +18,7 @@ import stat
 import sys
 import tempfile
 import threading
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -103,6 +104,15 @@ class CWError(Exception):
     def __init__(self, message, remedy=None):
         super().__init__(message)
         self.remedy = remedy
+
+
+def cli_guard(fn, *args):
+    """Run a CLI entry whose config or daemon checks can raise CWError: one error line, exit 1."""
+    try:
+        return fn(*args)
+    except CWError as e:
+        print(f"error: {e}" + (f"\n  remedy: {e.remedy}" if e.remedy else ""), file=sys.stderr)
+        return 1
 
 
 def home():
@@ -201,12 +211,12 @@ def read_json(path, default=None):
         return default
 
 
-def write_json(path, obj, mode=None):
+def atomic_write(path, text, mode=None):
     path = Path(path)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(obj, f, indent=2)
+            f.write(text)
             f.flush()
             os.fsync(f.fileno())
         if mode is not None:
@@ -215,6 +225,10 @@ def write_json(path, obj, mode=None):
     except Exception:
         os.unlink(tmp)
         raise
+
+
+def write_json(path, obj, mode=None):
+    atomic_write(path, json.dumps(obj, indent=2), mode)
 
 
 def update_meta(d, fn):
@@ -336,6 +350,110 @@ def role_profile(config, role, agent=None):
     if agent and kind == "claude-code":
         profile = {**profile, "model": agent["model"], "config_dir": agent["config_dir"]}
     return {**profile, "name": name}
+
+
+NAME_RE = re.compile(r"^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._][A-Za-z0-9._-]{0,99})$")
+HOSTED_KEYS = ("public_url", "github_client_id", "github_client_secret_file", "pat_dir")
+_ASKPASS = """#!/bin/sh
+case "$1" in
+  Username*) echo x-access-token ;;
+  *[@/]github.com\\'*) printf '%s\\n' "$GH_TOKEN" ;;
+esac
+"""
+
+
+def valid_port(p):
+    return isinstance(p, int) and not isinstance(p, bool) and 0 < p < 65536
+
+
+@functools.cache
+def hosted():
+    """The validated `hosted` config block, or None when hosted mode is off. Read once per process:
+    a later config edit or breakage cannot flip a running process's mode."""
+    raw = read_json(config_path(), default=None)
+    block = _validate_hosted(raw.get("hosted"), raw.get("port")) if isinstance(raw, dict) else None
+    if block is None and os.environ.get("CW_HOSTED") == "1":
+        raise CWError("CW_HOSTED=1 but config.json has no valid hosted block",
+                      remedy=f"fix or restore {config_path()}")
+    return block
+
+
+def _validate_hosted(block, port):
+    if block is None:
+        return None
+    fix = f"fix hosted in {config_path()}: public_url, github_client_id, github_client_secret_file, pat_dir"
+    if not isinstance(block, dict) or any(not isinstance(block.get(k), str) or not block[k] for k in HOSTED_KEYS):
+        raise CWError("invalid hosted config: all four keys must be non-empty strings", remedy=fix)
+    bad_url = CWError("invalid hosted config: public_url must be https://host[:port], no path or credentials",
+                      remedy=fix)
+    url = urllib.parse.urlsplit(block["public_url"].rstrip("/"))
+    try:
+        url_port = url.port
+    except ValueError:
+        raise bad_url from None
+    if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
+            or url.username is not None or url.password is not None):
+        raise bad_url
+    for key in ("github_client_secret_file", "pat_dir"):
+        if not os.path.isabs(block[key]):
+            raise CWError(f"invalid hosted config: {key} must be an absolute path", remedy=fix)
+    if not valid_port(port):  # DEFAULTS would mask a missing port, and hosted mode never falls back
+        raise CWError("hosted mode needs an integer `port` in config.json", remedy="set `port` in config.json")
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    netloc = host + (f":{url_port}" if url_port and url_port != 443 else "")
+    return {**{k: block[k] for k in HOSTED_KEYS}, "public_url": f"https://{netloc}", "netloc": netloc}
+
+
+@functools.cache
+def _hosted_files():
+    """-> (empty gh config dir, askpass script), made once per process; nothing secret in either."""
+    empty = home() / "gh-empty"
+    empty.mkdir(mode=0o700, exist_ok=True)
+    askpass = home() / "askpass"
+    if not os.access(askpass, os.X_OK) or askpass.read_text() != _ASKPASS:
+        atomic_write(askpass, _ASKPASS, 0o700)
+    return str(empty), str(askpass)
+
+
+def hardened_vars():
+    """Env that keeps host gh config and git credential helpers out of every subprocess. Nothing secret."""
+    return {"GH_CONFIG_DIR": _hosted_files()[0], "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper",
+            "GIT_CONFIG_VALUE_0": "", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def harden_env():
+    """Hosted daemon start: refuse an ambient token, then apply hardened_vars to os.environ."""
+    if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
+        raise CWError("hosted mode: GH_TOKEN/GITHUB_TOKEN is set in the daemon environment",
+                      remedy="unset it; PATs live in pat_dir files")
+    os.environ.update(hardened_vars())
+
+
+def read_env(gh_repo):
+    """Env for one GitHub read or fetch of owner/name. Hosted adds that owner's PAT as GH_TOKEN,
+    in the returned dict only (never os.environ)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    cfg = hosted()
+    if cfg is None:
+        return env
+    match = NAME_RE.fullmatch(gh_repo) if isinstance(gh_repo, str) else None
+    if not match:
+        raise CWError(f"bad repo for a hosted read: {gh_repo!r}", remedy="use owner/name")
+    pat = Path(cfg["pat_dir"]) / match.group(1).lower()
+    remedy = f"add {pat} (a read-only PAT for {match.group(1).lower()}), chmod 600"
+    try:
+        st = os.lstat(pat)
+    except OSError:
+        raise CWError(f"no PAT for owner {match.group(1)}", remedy=remedy) from None
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
+        raise CWError(f"{pat} must be a regular file, mode 0600, owned by the daemon user",
+                      remedy=f"chmod 600 {pat}")
+    token = pat.read_text().strip()
+    if not token:
+        raise CWError(f"{pat} is empty", remedy=remedy)
+    if not os.access(_hosted_files()[1], os.X_OK):  # deleted or chmod'd since the cached write
+        _hosted_files.cache_clear()
+    return {**env, **hardened_vars(), "GH_TOKEN": token, "GIT_ASKPASS": _hosted_files()[1]}
 
 
 def acquire_daemon_lock():

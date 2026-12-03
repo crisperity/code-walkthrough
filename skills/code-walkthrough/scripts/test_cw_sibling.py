@@ -110,14 +110,15 @@ def test_carry_forward_reannotates_only_the_changed_batch_and_keeps_parent_prose
         assert json.loads((sd / "prose.json").read_text())["overview"] == "PARENT OVERVIEW"
         assert analysis["verdict"] == "PARENT VERDICT"
 
-        live = cw_server._live_payload(sd.parent.name, sd.name, meta, sd, "tok", 1234)
+        url = lambda path: f"http://127.0.0.1:1234{path}?k=tok"  # noqa: E731
+        live = cw_server._live_payload(sd.parent.name, sd.name, meta, sd, "tok", url)
         sib = live["sibling"]
         assert sib["changed_files"] == ["b.py"] and sib["prose_carried"] is True
         assert sib["task_id"] == "t1" and sib["branch"] == "cw/t1" and sib["title"] == "Fix b"
         assert sib["sha"] == task_sha
         assert sib["parent_url"] == f"http://127.0.0.1:1234/walkthrough/{pd.parent.name}/{pd.name}/?k=tok"
         pm = cw_store.read_meta(pd)
-        assert cw_server._live_payload(pd.parent.name, pd.name, pm, pd, "tok", 1234)["sibling"] is None
+        assert cw_server._live_payload(pd.parent.name, pd.name, pm, pd, "tok", url)["sibling"] is None
 
         # prune: the sibling goes with its parent
         cw_server._remove_walkthrough(pm, pd)
@@ -173,7 +174,7 @@ def test_show_route_guards_reuse_and_publishing_is_off():
             assert smeta["status"] == "done", smeta
             assert smeta["sibling_of"]["oid"] == OID and smeta["pr"] is None
             assert smeta["sibling_of"]["title"] == "Fix b"
-            assert cw_server._live_payload(key, out["id"], smeta, sd, "t", 1)["sibling"]["title"] == "Fix b"
+            assert cw_server._live_payload(key, out["id"], smeta, sd, "t", lambda p: p)["sibling"]["title"] == "Fix b"
             assert smeta["target"] == pm["target"] + "+t1" and smeta["head"] == task_sha
             calls = _count(stub, "analysis-m")
 

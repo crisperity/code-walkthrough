@@ -78,6 +78,10 @@
 'use strict';
 if(!window.CW_LIVE) return;
 var LIVE=window.CW_LIVE;
+// Only the hosted daemon answers 401 (localhost uses 403): it means the session is gone, so reload and let the page GET redirect to sign-in.
+// Spliced into the page and the index, so this one wrapper covers every fetch on both.
+var nativeFetch=window.fetch;
+window.fetch=function(){return nativeFetch.apply(window,arguments).then(function(r){if(r.status===401) location.reload();return r;});};
 var MAC=/Mac|iPhone|iPad/.test((navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||'');
 var MOD=MAC?'⌘':'Ctrl';
 var uid=0, rseq=0, rowsCache=null, inline=null, dlg=null, pal=null, lastFocus=null;
