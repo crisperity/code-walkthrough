@@ -78,16 +78,34 @@ def make_repo(tmp, base_files, head_files):
 
 @contextmanager
 def temp_home():
+    import cw_store
     with tempfile.TemporaryDirectory() as tmp:
+        cw_store.hosted.cache_clear()
+        cw_store._hosted_files.cache_clear()
         old = os.environ.get("CODE_WALKTHROUGH_HOME")
         os.environ["CODE_WALKTHROUGH_HOME"] = tmp
         try:
             yield Path(tmp)
         finally:
+            cw_store.hosted.cache_clear()
+            cw_store._hosted_files.cache_clear()
             if old is None:
                 os.environ.pop("CODE_WALKTHROUGH_HOME", None)
             else:
                 os.environ["CODE_WALKTHROUGH_HOME"] = old
+
+
+def hosted_config(home, port=1, **over):
+    """Write a hosted config.json plus the client-secret file and pats/ dir it names. `port=None`
+    leaves the key out. -> the hosted block."""
+    home = Path(home)
+    secret = home / "client-secret"
+    secret.write_text("s3cret\n")
+    (home / "pats").mkdir(exist_ok=True)
+    block = {"public_url": "https://cw.test", "github_client_id": "cid",
+             "github_client_secret_file": str(secret), "pat_dir": str(home / "pats"), **over}
+    (home / "config.json").write_text(json.dumps({"hosted": block, **({} if port is None else {"port": port})}))
+    return block
 
 
 def write_config(home, profiles, roles, **limits):
@@ -283,7 +301,7 @@ def _save(name, data):
 
 
 def _log(op, argv, variables):
-    entry = {"argv": argv, "cwd": os.getcwd(), "gh_token": "GH_TOKEN" in os.environ,
+    entry = {"argv": argv, "cwd": os.getcwd(), "gh_token": "GH_TOKEN" in os.environ, "gh_token_value": os.environ.get("GH_TOKEN"),
              "github_token": "GITHUB_TOKEN" in os.environ, "op": op, "variables": variables}
     with open(log_path, "a") as f:
         f.write(json.dumps(entry) + "\\n")
@@ -949,7 +967,7 @@ def running_daemon(idle_s=None):
 
 
 def request(daemon, method, path, *, host=None, origin=None, token=None, body=None, timeout=5,
-            headers=None):
+            headers=None, return_headers=False):
     conn = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=timeout)
     try:
         conn.putrequest(method, path, skip_host=True)
@@ -966,7 +984,8 @@ def request(daemon, method, path, *, host=None, origin=None, token=None, body=No
             conn.putheader("Content-Type", "application/json")
         conn.endheaders(data)
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        data = resp.read()
+        return (resp.status, resp.getheaders(), data) if return_headers else (resp.status, data)
     finally:
         conn.close()
 
