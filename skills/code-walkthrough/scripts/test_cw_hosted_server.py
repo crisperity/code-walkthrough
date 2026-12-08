@@ -5,9 +5,11 @@ No network and no real credentials: cw_auth._github is replaced, secrets are tem
 import http.client
 import inspect
 import json
+import os
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.parse
 from collections import namedtuple
@@ -18,11 +20,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import cw_auth  # noqa: E402
+import cw_ci  # noqa: E402
+import cw_index  # noqa: E402
 import cw_mcp  # noqa: E402
 import cw_server  # noqa: E402
 import cw_store  # noqa: E402
 import cw_testlib  # noqa: E402
-from test_cw_server import KEY, WID, _make_walkthrough  # noqa: E402
+from test_cw_server import KEY, WID, FakeRunner, _make_walkthrough  # noqa: E402
 
 PUBLIC = "https://cw.test"
 HOST = "cw.test"
@@ -125,9 +129,12 @@ def _probes():
 
 
 def _allowed(method, path):
+    if method == "POST":
+        return path == "/api/ci/build"
     return method == "GET" and (
         path in {"/health", "/auth/login", "/auth/callback", "/walkthrough", "/walkthrough/", "/api/walkthroughs",
-                 *cw_server._PWA_ASSETS} or cw_server._PAGE_RE.match(path) or cw_server._EVENTS_RE.match(path))
+                 *cw_server._PWA_ASSETS} or cw_server._PAGE_RE.match(path) or cw_server._EVENTS_RE.match(path)
+        or cw_server._CI_STATUS_RE.match(path))
 
 
 def test_deny_by_default_for_every_known_route(monkeypatch):
@@ -468,3 +475,429 @@ def test_forged_state_whose_exchange_fails_takes_no_slot(monkeypatch):
             r = call(daemon, "GET", f"/auth/callback?code=dead&state={forged}", headers={"Cookie": f"__Host-cw_st={forged}."})
             assert r.status == 403 and b"GitHub sign-in failed" in r.body
         assert len(github.calls) == 2 and daemon.sessions._used_states == {}
+
+
+# --- CI build endpoint ---
+
+H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
+CI = {"Authorization": "Bearer ci-s3cret"}
+
+
+class CIRunner:
+    """prepare_walkthrough/run for one PR walkthrough, keyed like the real ones: a running or already
+    built head is reused, anything else starts a build. Runs wait on `gate`; `fail_runs` runs raise."""
+
+    def __init__(self):
+        self.runs = []
+        self.fail_runs = 0
+        self.started = threading.Event()
+        self.gate = threading.Event()
+
+    def prepare_walkthrough(self, params, is_running=lambda d: False, edit_guard=None):
+        d = cw_store.walkthrough_dir(KEY, WID, create=True)
+        meta = cw_store.read_meta(d)
+        if is_running(d) or (meta and meta["head"] == params["head"] and meta["status"] == "done"):
+            return d, meta, True
+        meta = {"id": WID, "key": KEY, "status": "building", "head": params["head"], "gh_repo": "o/r",
+                "pr": params["pr"], "steps": {}, "usage": {}, "batches_done": [], "batches": 0, "page": "partial",
+                "rev": 0, "gate": [], "error": None, "remedy": None, "slug": "slug"}
+        cw_store.write_json(d / "meta.json", meta)
+        return d, meta, False
+
+    def run(self, d, on_event):
+        self.runs.append(cw_store.read_meta(d)["head"])
+        self.started.set()
+        self.gate.wait(5)
+        if self.fail_runs:
+            self.fail_runs -= 1
+            raise RuntimeError("boom")
+        cw_store.update_meta(d, lambda m: m.update(status="done"))
+
+
+@contextmanager
+def ci_daemon(monkeypatch, trust=("o/r",), owner_secret=None, fake_args=True):
+    """A hosted daemon trusting `trust`, CIRunner as runner and, with fake_args, a PR head the test moves
+    through the returned `pr` dict. -> (daemon, runner, pr, home)."""
+    with hosted_env(monkeypatch) as (home, _github):
+        over = {}
+        if owner_secret is not None:
+            (home / "own-secret").write_text(owner_secret)
+            over["ci_owner_secret_files"] = {"O": str(home / "own-secret")}
+        cw_testlib.hosted_config(home, **over)
+        cfg = json.loads((home / "config.json").read_text())
+        (home / "config.json").write_text(json.dumps({**cfg, "trust": {"repos": list(trust)}}))
+        runner, pr = CIRunner(), {"head": H1, "repos": []}
+
+        def start_args(parsed, repo, clone=False, **kw):
+            pr["repos"].append((repo, clone))
+            return {"repo": repo, "head": pr["head"], "pr": parsed["pr"]}
+
+        monkeypatch.setattr(cw_server, "runner", runner)
+        if fake_args:
+            monkeypatch.setattr(cw_index, "start_args", start_args)
+        daemon = cw_server.Daemon(write_server_json=False).start()
+        daemon.pending = []  # one entry per run end whose follow-up has not finished; see quiesce
+        release, follow_up = daemon._release_run, daemon._ci_follow_up
+
+        def counted_release(d):
+            daemon.pending.append(1)
+            note = release(d)
+            if not note:
+                daemon.pending.pop()
+            return note
+
+        def counted_follow_up(*a):
+            try:
+                follow_up(*a)
+            finally:
+                daemon.pending.pop()
+
+        monkeypatch.setattr(daemon, "_release_run", counted_release)
+        verify = daemon._ci_verify
+
+        def counted_verify(*a):
+            daemon.pending.append(1)
+            verify(*a)
+
+        daemon._ci_retry_delays = (0, 0)
+        monkeypatch.setattr(daemon, "_ci_follow_up", counted_follow_up)
+        monkeypatch.setattr(daemon, "_ci_verify", counted_verify)
+        try:
+            yield daemon, runner, pr, home
+        finally:
+            runner.gate.set()
+            daemon.stop()
+            wait_for(lambda: not daemon._run_threads)
+
+
+def wait_for(cond, timeout=5):
+    end = time.time() + timeout
+    while time.time() < end and not cond():
+        time.sleep(0.01)
+    return cond()
+
+
+def post(daemon, head=H1, *, repo="o/r", headers=CI, body=None):
+    return call(daemon, "POST", "/api/ci/build", headers=headers,
+                body=json.dumps(body if body is not None else {"repo": repo, "pr": 7, "head_sha": head, "x": 1}))
+
+
+def jbody(resp):
+    return json.loads(resp.body)
+
+
+def quiesce(daemon):
+    """No run live and no follow-up pending or in flight, so the callers' run counts are final."""
+    assert wait_for(lambda: not daemon._run_threads and not daemon._ci_next and not daemon.pending)
+
+
+def test_ci_build_accepts_and_starts_one_run(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        r = post(daemon)
+        assert r.status == 202 and header(r, "Content-Type") == "application/json"
+        assert jbody(r) == {"url": f"{PUBLIC}{PAGE}", "key": KEY, "id": WID, "status": "building",
+                            "head_sha": H1, "queued": False}
+        assert runner.started.wait(5) and pr["repos"] == [("o/r", True)]
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H1]
+
+
+BAD = {"Authorization": "Bearer nope"}
+
+
+@pytest.mark.parametrize("want, reqs", [
+    (400, [{"body": ""}, {"body": "{"}, {"body": json.dumps({"repo": "o/r", "pr": 0, "head_sha": H1})}, {"body": "[1]"}]),
+    (401, [{"headers": {}}, {"headers": BAD}, {"headers": {"Authorization": "ci-s3cret"}}]),
+    (403, [{"repo": "o/other"}]),
+    (409, [{}]),
+])
+def test_ci_build_error_codes(monkeypatch, want, reqs):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        if want == 409:
+            pr["head"] = H2
+        for req in reqs:
+            r = post(daemon, **req)
+            assert r.status == want and jbody(r)["error"] and jbody(r)["remedy"], req
+        if want == 409:
+            assert jbody(r)["head_sha"] == H2
+        assert runner.runs == [] and not daemon._run_threads
+
+
+@pytest.mark.parametrize("req, exhausted, moved, want", [
+    ({"headers": BAD, "body": "{"}, None, False, 400),
+    ({"headers": BAD, "repo": "o/other"}, None, False, 401),
+    ({"repo": "o/other"}, None, False, 403),
+    ({"repo": "o/other"}, "o/other", False, 403),
+    ({}, "o/r", True, 429),
+])
+def test_ci_build_check_order(monkeypatch, req, exhausted, moved, want):
+    """body, then secret, then allowlist, then rate limit, then PR head; a rejected request takes no rate token."""
+    with ci_daemon(monkeypatch) as (daemon, _runner, pr, _home):
+        daemon.ci_limit = cw_ci.RateLimiter(limit=1)
+        if exhausted:
+            assert daemon.ci_limit.take(exhausted) == 0
+        if moved:
+            pr["head"] = H2
+        r = post(daemon, **req)
+        assert r.status == want
+        if want != 403:
+            assert b"trusted" not in r.body  # the allowlist is not probeable before the secret passes
+        if not exhausted:
+            assert post(daemon).status == 202
+
+
+def test_ci_owner_secret_replaces_the_global_one(monkeypatch):
+    with ci_daemon(monkeypatch, owner_secret="own\n") as (daemon, _runner, _pr, _home):
+        assert post(daemon).status == 401
+        assert post(daemon, headers={"Authorization": "Bearer own"}).status == 202
+    with ci_daemon(monkeypatch, owner_secret="\n") as (daemon, _runner, _pr, _home):
+        assert post(daemon).status == 401 and post(daemon, headers={"Authorization": "Bearer "}).status == 401
+
+
+def test_ci_build_rate_limit_returns_retry_after(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, _pr, _home):
+        daemon.ci_limit = cw_ci.RateLimiter(limit=1)
+        assert post(daemon).status == 202
+        r = post(daemon)
+        assert r.status == 429 and int(header(r, "Retry-After")) > 0 and jbody(r)["remedy"]
+        runner.gate.set()
+
+
+def test_ci_build_is_a_502_when_the_head_lookup_fails(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, _pr, _home):
+        def boom(*a, **kw):
+            raise cw_store.CWError("gh pr view failed", remedy="check the PAT")
+
+        monkeypatch.setattr(cw_index, "start_args", boom)
+        r = post(daemon)
+        assert r.status == 502 and jbody(r) == {"error": "gh pr view failed", "remedy": "check the PAT"}
+        assert runner.runs == []
+
+
+def test_two_pushes_mid_build_give_exactly_one_follow_up(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        d = cw_store.walkthrough_dir(KEY, WID)
+        assert post(daemon, H1).status == 202 and runner.started.wait(5)
+        pr["head"] = H2
+        for _ in range(2):
+            r = post(daemon, H2)
+            assert r.status == 202 and jbody(r)["status"] == "queued" and jbody(r)["queued"] is True
+        assert str(d) in daemon._ci_next
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H1, H2] and cw_store.read_meta(d)["status"] == "done"
+
+
+def test_same_head_mid_build_gives_no_follow_up(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        post(daemon, H1)
+        assert runner.started.wait(5)
+        r = post(daemon, H1)
+        assert r.status == 202 and jbody(r)["queued"] is False and jbody(r)["status"] == "building"
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H1]
+
+
+def test_follow_up_skips_a_head_that_is_already_built(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        post(daemon, H1)
+        assert runner.started.wait(5)
+        pr["head"] = H2
+        assert jbody(post(daemon, H2))["queued"] is True
+        pr["head"] = H1  # force-pushed back before the build ended
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H1]
+
+
+def test_failed_build_still_runs_the_follow_up(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        runner.fail_runs = 1
+        post(daemon, H1)
+        assert runner.started.wait(5)
+        pr["head"] = H2
+        post(daemon, H2)
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H1, H2]
+        assert cw_store.read_meta(cw_store.walkthrough_dir(KEY, WID))["status"] == "done"
+
+
+def test_follow_up_rechecks_the_allowlist(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, home):
+        post(daemon, H1)
+        assert runner.started.wait(5)
+        pr["head"] = H2
+        post(daemon, H2)
+        cfg = json.loads((home / "config.json").read_text())
+        (home / "config.json").write_text(json.dumps({**cfg, "trust": {"repos": []}}))
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H1]
+
+
+def test_older_head_checked_before_a_newer_build_started_does_not_rebuild(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        checked = time.monotonic()
+        pr["head"] = H2
+        runner.gate.set()
+        assert post(daemon, H2).status == 202
+        quiesce(daemon)
+        cw_server._tool_walkthrough_start(daemon, {"repo": "o/r", "head": H1, "pr": 7}, ci=("o/r", 7, checked))
+        quiesce(daemon)
+        d = cw_store.walkthrough_dir(KEY, WID)
+        assert runner.runs == [H2] and cw_store.read_meta(d)["head"] == H2 and daemon._ci_next == {}
+
+
+def test_newer_request_still_builds_when_the_older_one_took_the_lock_first(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        runner.gate.set()
+        t1 = time.monotonic()
+        for head, checked in ((H1, t1), (H2, t1 + 1)):  # H1 read first but reaches START_LOCK, builds and ends first
+            cw_server._tool_walkthrough_start(daemon, {"repo": "o/r", "head": head, "pr": 7}, ci=("o/r", 7, checked))
+            quiesce(daemon)
+        assert runner.runs == [H1, H2]
+        assert cw_store.read_meta(cw_store.walkthrough_dir(KEY, WID))["head"] == H2
+
+
+def test_older_stamped_request_with_a_newer_head_is_verified_not_dropped(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        runner.gate.set()
+        t1 = time.monotonic()
+        cw_server._tool_walkthrough_start(daemon, {"repo": "o/r", "head": H1, "pr": 7}, ci=("o/r", 7, t1 + 1))
+        quiesce(daemon)
+        pr["head"] = H2  # the request that read H2 got a slow API response, so it carries the older stamp
+        res = cw_server._tool_walkthrough_start(daemon, {"repo": "o/r", "head": H2, "pr": 7}, ci=("o/r", 7, t1))
+        assert res["queued"] is True
+        quiesce(daemon)
+        assert runner.runs == [H1, H2]
+
+
+def test_stale_request_returns_202_queued(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        runner.gate.set()
+        assert post(daemon, H1).status == 202
+        quiesce(daemon)
+        pr["head"] = H2
+        seen = str(cw_store.walkthrough_dir(KEY, WID))
+        daemon._ci_seen[seen] = time.monotonic() + 3600  # a later-read request already reached this walkthrough
+        r = post(daemon, H2)
+        assert r.status == 202 and jbody(r)["queued"] is True and jbody(r)["status"] == "queued"
+        with cw_server.START_LOCK:  # the verify thread re-stamps under this lock, so reset under it too
+            daemon._ci_seen[seen] = 0
+        quiesce(daemon)
+        assert runner.runs == [H1, H2]
+
+
+def test_follow_up_retries_after_a_transient_read_failure(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        post(daemon, H1)
+        assert runner.started.wait(5)
+        pr["head"] = H2
+        post(daemon, H2)
+        real, calls = cw_index.start_args, []
+
+        def flaky(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise cw_store.CWError("gh down", remedy="retry")
+            return real(*a, **kw)
+
+        monkeypatch.setattr(cw_index, "start_args", flaky)
+        runner.gate.set()
+        quiesce(daemon)
+        assert len(calls) == 2 and runner.runs == [H1, H2]
+
+
+def test_follow_up_gives_up_after_three_failures(monkeypatch, capsys):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        post(daemon, H1)
+        assert runner.started.wait(5)
+        pr["head"] = H2
+        post(daemon, H2)
+        calls = []
+
+        def down(*a, **kw):
+            calls.append(1)
+            raise cw_store.CWError("gh down", remedy="retry")
+
+        monkeypatch.setattr(cw_index, "start_args", down)
+        runner.gate.set()
+        quiesce(daemon)
+        assert len(calls) == 3 and runner.runs == [H1]
+        assert "not started: gh down" in capsys.readouterr().err
+
+
+def test_hosted_daemon_never_links_a_ticket(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, _pr, _home):
+        runner.gate.set()
+        post(daemon)
+        quiesce(daemon)
+        d = cw_store.walkthrough_dir(KEY, WID)
+        cw_store.update_meta(d, lambda m: m.update(ticket_hint={"key": "ABC-1"}))
+        turns = []
+        monkeypatch.setattr(daemon, "start_ticket_turn", lambda *a, **kw: turns.append(a))
+        assert daemon.maybe_link_ticket(KEY, WID, d) is None and turns == []
+
+
+OWN = {"Authorization": "Bearer own"}
+
+
+@pytest.mark.parametrize("owner_secret, ok", [(None, CI), ("own\n", OWN)], ids=["global-secret", "owner-secret"])
+def test_ci_status_route(monkeypatch, owner_secret, ok):
+    with ci_daemon(monkeypatch, owner_secret=owner_secret) as (daemon, runner, pr, _home):
+        path = f"/api/ci/build/{KEY}/{WID}"
+        assert call(daemon, "GET", path, headers=CI).status == 404  # unknown walkthrough: the global secret decides
+        post(daemon, H1, headers=ok)
+        assert runner.started.wait(5)
+        for headers in ({}, BAD, *([CI] if owner_secret else [])):
+            assert call(daemon, "GET", path, headers=headers).status == 401
+        assert call(daemon, "GET", "/api/ci/build/bad%20key/x", headers=CI).status == 404
+        r = call(daemon, "GET", path, headers=ok)
+        assert r.status == 200
+        assert jbody(r) == {"url": f"{PUBLIC}{PAGE}", "status": "building", "head_sha": H1, "queued": False}
+        pr["head"] = H2
+        post(daemon, H2, headers=ok)
+        assert jbody(call(daemon, "GET", path, headers=ok))["queued"] is True
+        runner.gate.set()
+        quiesce(daemon)
+        assert jbody(call(daemon, "GET", path, headers=ok)) == {
+            "url": f"{PUBLIC}{PAGE}", "status": "done", "head_sha": H2, "queued": False}
+
+
+def test_ci_path_only_reads_github_with_the_bot_pat(monkeypatch, tmp_path):
+    info = {"baseRefName": "main", "headRefName": "f", "headRefOid": H1, "title": "t", "isCrossRepository": False}
+    with cw_testlib.fake_gh(tmp_path, pr_info=info) as gh, \
+            ci_daemon(monkeypatch, fake_args=False) as (daemon, runner, _pr, home):
+        pat = home / "pats" / "o"
+        pat.write_text("bot-pat")
+        os.chmod(pat, 0o600)
+        assert post(daemon).status == 202
+        runner.gate.set()
+        quiesce(daemon)
+        calls = gh.log()
+        assert calls and all(c["argv"][:2] == ["pr", "view"] and c["gh_token_value"] == "bot-pat" for c in calls)
+
+
+def test_ci_routes_are_404_on_localhost():
+    with cw_testlib.temp_home(), cw_testlib.running_daemon() as daemon:
+        hdr = {**CI, "X-CW-Token": daemon.token}
+        assert cw_testlib.request(daemon, "POST", "/api/ci/build", headers=hdr, body="{}")[0] == 404
+        assert cw_testlib.request(daemon, "GET", f"/api/ci/build/{KEY}/{WID}", headers=hdr)[0] == 404
+
+
+def test_localhost_run_teardown_does_not_take_start_lock():
+    with cw_testlib.temp_home() as home, cw_testlib.running_daemon() as daemon:
+        runner = FakeRunner()
+        runner.release.set()
+        d = cw_store.walkthrough_dir(KEY, WID)
+        _make_walkthrough(home, status="building")
+        old, cw_server.runner = cw_server.runner, runner
+        try:
+            with cw_server.START_LOCK:
+                daemon.start_run(KEY, WID, d)
+                assert wait_for(lambda: not daemon.is_running(d))
+        finally:
+            cw_server.runner = old

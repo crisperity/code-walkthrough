@@ -96,14 +96,17 @@ def temp_home():
 
 
 def hosted_config(home, port=1, **over):
-    """Write a hosted config.json plus the client-secret file and pats/ dir it names. `port=None`
+    """Write a hosted config.json plus the client-secret and ci-secret files and pats/ dir it names. `port=None`
     leaves the key out. -> the hosted block."""
     home = Path(home)
     secret = home / "client-secret"
     secret.write_text("s3cret\n")
+    ci_secret = home / "ci-secret"
+    ci_secret.write_text("ci-s3cret\n")
     (home / "pats").mkdir(exist_ok=True)
     block = {"public_url": "https://cw.test", "github_client_id": "cid",
-             "github_client_secret_file": str(secret), "pat_dir": str(home / "pats"), **over}
+             "github_client_secret_file": str(secret), "pat_dir": str(home / "pats"),
+             "ci_secret_file": str(ci_secret), **over}
     (home / "config.json").write_text(json.dumps({"hosted": block, **({} if port is None else {"port": port})}))
     return block
 

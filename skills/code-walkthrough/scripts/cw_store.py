@@ -394,14 +394,24 @@ def _validate_hosted(block, port):
     if (url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment
             or url.username is not None or url.password is not None):
         raise bad_url
-    for key in ("github_client_secret_file", "pat_dir"):
-        if not os.path.isabs(block[key]):
+    ci_files = block.get("ci_owner_secret_files", {})
+    if not isinstance(ci_files, dict):
+        raise CWError("invalid hosted config: ci_owner_secret_files must be an object of owner -> absolute path",
+                      remedy=fix)
+    optional = {"ci_secret_file": block["ci_secret_file"]} if "ci_secret_file" in block else {}
+    for key, path in {"github_client_secret_file": block["github_client_secret_file"], "pat_dir": block["pat_dir"],
+                      **optional, **{f"ci_owner_secret_files[{o}]": p for o, p in ci_files.items()}}.items():
+        if not isinstance(path, str) or not os.path.isabs(path):
             raise CWError(f"invalid hosted config: {key} must be an absolute path", remedy=fix)
     if not valid_port(port):  # DEFAULTS would mask a missing port, and hosted mode never falls back
         raise CWError("hosted mode needs an integer `port` in config.json", remedy="set `port` in config.json")
+    if len({str(o).lower() for o in ci_files}) != len(ci_files):
+        raise CWError("invalid hosted config: ci_owner_secret_files has owners that differ only in case", remedy=fix)
     host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
     netloc = host + (f":{url_port}" if url_port and url_port != 443 else "")
-    return {**{k: block[k] for k in HOSTED_KEYS}, "public_url": f"https://{netloc}", "netloc": netloc}
+    return {**{k: block[k] for k in HOSTED_KEYS}, "public_url": f"https://{netloc}", "netloc": netloc,
+            "ci_secret_file": block.get("ci_secret_file"),
+            "ci_owner_secret_files": {str(o).lower(): p for o, p in ci_files.items()}}
 
 
 @functools.cache
