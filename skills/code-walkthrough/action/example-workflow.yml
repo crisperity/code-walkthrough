@@ -1,0 +1,25 @@
+# Copy to .github/workflows/code-walkthrough.yml in the repository to review.
+# pull_request_target runs the base branch's workflow with a write token, so
+# this job must never check out or run code from the pull request.
+name: Code walkthrough
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: cw-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  walkthrough:
+    if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: crisperity/code-walkthrough/skills/code-walkthrough/action@0000000000000000000000000000000000000000 # pin a release tag or a full commit SHA, never a branch: this job holds the secret
+        with:
+          server-url: ${{ vars.CW_SERVER_URL }}
+          secret: ${{ secrets.CW_CI_SECRET }}
+          wait: "true"
