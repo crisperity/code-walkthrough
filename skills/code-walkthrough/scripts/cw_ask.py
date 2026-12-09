@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -44,6 +45,11 @@ DELTA_INTERVAL_S = 0.1
 DETAIL_MAX = 200
 MCP_PREFIX = "mcp__cw__"
 THREAD_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+try:
+    DAILY_THREAD_TOKENS = int(os.environ.get("CW_DAILY_THREAD_TOKENS") or 2_000_000)
+except ValueError:
+    DAILY_THREAD_TOKENS = 2_000_000
+MAX_INFLIGHT_THREADS = 2
 
 
 def validate_anchor(anchor):
@@ -249,6 +255,32 @@ def read_qa(d, limit=None):
         r.setdefault("question", r["comment"])
         turns.append(r)
     return turns[-limit:] if limit is not None else turns
+
+
+class ThreadLimit(cw_store.CWError):
+    """The reviewer already has MAX_INFLIGHT_THREADS turns running."""
+
+
+def _owned(record, owner):
+    """Hosted turns carry their reviewer's GitHub id; localhost records stay untagged."""
+    if owner is not None:
+        record["owner"] = owner
+    return record
+
+
+def tokens_today(owner):
+    """Input + output tokens of the turns `owner` started since local midnight, over every walkthrough.
+    Tokens, not dollars: claude-code records have cost_usd None."""
+    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    total = 0
+    # ponytail: reads every qa.jsonl in the store per ask; a per-day ledger if the store grows large
+    for qa in cw_store.store_root().glob("*/*/qa.jsonl"):
+        for r in read_qa(qa.parent):
+            started = str(r.get("started_at") or "")
+            if r.get("owner") == owner and started and datetime.fromisoformat(started.replace("Z", "+00:00")) >= midnight:
+                usage = r.get("usage") or {}
+                total += (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+    return total
 
 
 def read_threads(d):
@@ -928,12 +960,13 @@ def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=Non
 
 
 def begin_turn(d, qid, anchor, comment, thread_id=None, on_event=None, source="user", anchors=None,
-               mode="review"):
+               mode="review", owner=None):
     """Persist the comment as a pending record before any model work, so it survives a crash
     and shows up in GET /qa while the turn is queued."""
     record = _with_anchors({"qid": qid, "thread_id": thread_id or qid, "anchor": anchor, "comment": comment,
                             "question": comment, "started_at": cw_store.now_iso(), "status": "pending",
                             "source": source, "mode": mode}, anchors)
+    _owned(record, owner)
     _append_qa(d, record)
     if on_event:
         on_event("thread", {"kind": "turn", "record": record})
@@ -952,12 +985,12 @@ def finalise_stale(d, in_flight):
     mid-turn) with an error record, so the page stops showing it as working."""
     for r in read_qa(d):
         if r.get("status") == "pending" and r["qid"] not in in_flight:
-            _append_qa(d, _with_anchors({
+            _append_qa(d, _owned(_with_anchors({
                 "qid": r["qid"], "thread_id": r["thread_id"], "anchor": r.get("anchor"),
                 "comment": r["comment"], "question": r["question"], "source": r["source"], "mode": r["mode"],
                 "started_at": r.get("started_at"), "finished_at": cw_store.now_iso(),
                 "status": "error", "error": "turn was interrupted",
-                "remedy": "send the comment again"}, r.get("anchors")))
+                "remedy": "send the comment again"}, r.get("anchors")), r.get("owner")))
             sweep_outcomes(d, r["qid"], r["thread_id"])
     fail_interrupted_tasks(d, in_flight)
 
@@ -1203,7 +1236,7 @@ def _openai_tools(d, qid, thread_id, on_event, live):
 
 
 def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, source="user", anchors=None,
-           mode="review", prepare=None, after_turn=None):
+           mode="review", prepare=None, after_turn=None, owner=None):
     """Never raises: everything that can fail, including loading config and resolving the
     thread profile, runs inside the try below so a misconfigured role lands as an ordinary
     status: "error" record instead of killing the daemon's background thread silently.
@@ -1218,6 +1251,7 @@ def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, s
         "error": None, "remedy": None, "profile": None, "model": None, "session_id": None,
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None},
     }, anchors)
+    _owned(record, owner)
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None}
 
     try:

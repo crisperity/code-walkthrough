@@ -663,8 +663,8 @@ def test_events_registers_before_building_snapshot():
         with running_daemon() as daemon:
             real = daemon.inflight
 
-            def inflight_then_emit(key, wid):
-                turns = real(key, wid)
+            def inflight_then_emit(key, wid, owner=None):
+                turns = real(key, wid, owner)
                 daemon.hub.emit(key, wid, "delta", {"qid": "q-0", "thread_id": "q-0", "seq": 1, "text": "x"})
                 return turns
 
@@ -826,7 +826,7 @@ def test_full_turns_queue_behind_each_other_review_turns_do_not(monkeypatch):
         d = ask._claude_done(home)
         key, wid = d.parent.name, d.name
         with running_daemon() as daemon:
-            monkeypatch.setattr(daemon.hub, "emit", lambda k, w, ev, data: events.append((ev, data)))
+            monkeypatch.setattr(daemon.hub, "emit", lambda k, w, ev, data, owner=None: events.append((ev, data)))
 
             def start(qid, thread, mode):
                 release[qid] = threading.Event()

@@ -266,6 +266,12 @@ def user_dir(d, session):
     return Path(d) if session is None else Path(d) / "users" / str(session.user_id)
 
 
+def pr_authored_by(meta, login):
+    """Hosted own_pr: whether this reviewer's login is the PR author recorded at build time; None when unknown."""
+    author = meta.get("pr_author")
+    return author.lower() == login.lower() if author and login else None
+
+
 def _is_user_note(n):
     return n.get("origin") == "local" and n.get("state") in ("draft", "in_review")
 

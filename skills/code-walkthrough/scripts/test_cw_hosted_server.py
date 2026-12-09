@@ -26,7 +26,17 @@ import cw_mcp  # noqa: E402
 import cw_server  # noqa: E402
 import cw_store  # noqa: E402
 import cw_testlib  # noqa: E402
-from test_cw_server import KEY, WID, FakeRunner, _make_walkthrough  # noqa: E402
+from test_cw_server import KEY, WID, FakeRunner  # noqa: E402
+from test_cw_server import _make_walkthrough as _make_local  # noqa: E402
+
+
+def _make_walkthrough(home, **kw):
+    """A walkthrough of o/r: hosted mode only serves walkthroughs of a GitHub repo."""
+    d, meta = _make_local(home, **kw)
+    meta["gh_repo"] = "o/r"
+    cw_store.write_json(d / "meta.json", meta)
+    return d, meta
+
 
 PUBLIC = "https://cw.test"
 HOST = "cw.test"
