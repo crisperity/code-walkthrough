@@ -24,6 +24,8 @@ place instead (shown under the same PR/pushed conditions): it previews the same 
 resolutions in a confirm dialog, then posts them itself through the daemon rather than handing
 the reader a command to run (`references/live.md`'s Posting section has the full flow).
 
+In hosted mode writes run with the signed-in reviewer's own token; see `references/hosted.md`.
+
 `notes.py import`, `deliver` and `submit` (hand-fed notes JSON, one GraphQL pending review) still
 work for a state.json-driven posting flow; the page does not feed them.
 

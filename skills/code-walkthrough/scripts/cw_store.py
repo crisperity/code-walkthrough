@@ -262,8 +262,9 @@ def dir_lock(d):
 
 
 def user_dir(d, session):
-    """Where one reviewer's own notes live: d itself on localhost (no session), d/users/<GitHub id> hosted."""
-    return Path(d) if session is None else Path(d) / "users" / str(session.user_id)
+    """Where one reviewer's own notes live: d itself on localhost (no session), d/users/<GitHub id> hosted.
+    session is a session or a bare GitHub id."""
+    return Path(d) if session is None else Path(d) / "users" / str(getattr(session, "user_id", session))
 
 
 def pr_authored_by(meta, login):
@@ -276,14 +277,19 @@ def _is_user_note(n):
     return n.get("origin") == "local" and n.get("state") in ("draft", "in_review")
 
 
+def _overlay(shared, mine, keep=None):
+    """shared plus the notes in `mine` (those passing keep) whose id shared does not already have."""
+    ids = {n.get("id") for n in shared}
+    return shared + [n for n in mine if (keep is None or keep(n)) and n.get("id") not in ids]
+
+
 def user_notes(d, session):
     """Shared posted and GitHub notes plus this reviewer's own in_review notes and drafts."""
     shared = (read_json(Path(d) / "state.json", default=None) or {}).get("notes", [])
     if session is None:
         return shared
-    ids = {n.get("id") for n in shared}
     mine = (read_json(user_dir(d, session) / "state.json", default=None) or {}).get("notes", [])
-    return shared + [n for n in mine if n.get("id") not in ids]
+    return _overlay(shared, mine)
 
 
 def merge_user_state(d, session):
@@ -293,11 +299,9 @@ def merge_user_state(d, session):
     ud = user_dir(d, session)
     ud.mkdir(parents=True, exist_ok=True)
     shared = read_json(Path(d) / "state.json", default=None) or {}
-    ids = {n.get("id") for n in shared.get("notes", [])}
     mine = (read_json(ud / "state.json", default=None) or {}).get("notes", [])
     write_json(ud / "state.json", {"meta": shared.get("meta") or {},
-                                   "notes": shared.get("notes", [])
-                                   + [n for n in mine if _is_user_note(n) and n.get("id") not in ids]})
+                                   "notes": _overlay(shared.get("notes", []), mine, _is_user_note)})
     return ud / "state.json"
 
 
@@ -318,8 +322,10 @@ def split_user_state(d, session, recover=False):
     moved = {n.get("id"): n for n in notes if not _is_user_note(n) and not dupe(n)
              and not (recover and n.get("origin") != "local")}
     kept = [moved.pop(n.get("id"), n) for n in shared.get("notes", []) if not dupe(n)]
-    shared["notes"] = kept + list(moved.values())
-    write_json(Path(d) / "state.json", shared)
+    merged_notes = kept + list(moved.values())
+    if merged_notes != shared.get("notes"):
+        shared["notes"] = merged_notes
+        write_json(Path(d) / "state.json", shared)
     write_json(ud / "state.json", {"notes": [n for n in notes if _is_user_note(n)]})
 
 

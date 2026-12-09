@@ -27,7 +27,6 @@ import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 import cw_agent  # noqa: E402
@@ -811,6 +810,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _hosted_session(self):
         return self._session() if self.server.cw_daemon.hosted else None
 
+    @staticmethod
+    def _uid(session):
+        return session.user_id if session else None
+
+    def _owns(self, d, ident):
+        return _owns_thread(d, ident, self._hosted_session())
+
     def _gh_write(self, meta, args):
         """A notes.py GitHub write under this reviewer's own token (hosted), the local gh login otherwise."""
         session = self._hosted_session()
@@ -925,13 +931,13 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         return d
 
-    def _repo_access(self, d):
+    def _repo_access(self, d, meta=None):
         """What this reviewer may do on the walkthrough's repo; localhost is unrestricted."""
         daemon = self.server.cw_daemon
         if not daemon.hosted:
             return {"read": True, "thread": True}
         session = self._session()
-        repo = (cw_store.read_meta(d) or {}).get("gh_repo")
+        repo = (meta or cw_store.read_meta(d) or {}).get("gh_repo")
         return daemon.sessions.repo_access(session, repo) if session and repo else cw_auth.NO_ACCESS
 
     def _visible(self, entries):
@@ -945,8 +951,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _emitter(self, key, wid):
         """Hub emit tagged with this reviewer, so their thread and post events reach only their tabs."""
-        session = self._hosted_session()
-        owner = session.user_id if session else None
+        owner = self._uid(self._hosted_session())
         return lambda ev, data: self.server.cw_daemon.hub.emit(key, wid, ev, data, owner)
 
     def _tracked(self, fn):
@@ -1162,11 +1167,11 @@ class _Handler(BaseHTTPRequestHandler):
         daemon = self.server.cw_daemon
         sid = self._sid()
         session = self._hosted_session()
-        owner = session.user_id if session else None
+        owner = self._uid(session)
         q = daemon.hub.register(key, wid, owner)
         try:
             meta = cw_store.read_meta(d) or {}
-            live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url, self._hosted_session())
+            live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url, session)
             snapshot = _snapshot_payload(live)
             snapshot["turns"] = daemon.inflight(key, wid, owner)
 
@@ -1185,7 +1190,7 @@ class _Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     pass
                 if time.monotonic() - last_beat >= daemon.beat_s:
-                    access = self._repo_access(d) if daemon.hosted else {"read": True}
+                    access = self._repo_access(d, meta)
                     if daemon.hosted and (daemon.sessions.get(sid) is None
                                           or not (access["read"] or access.get("unknown"))):
                         self.close_connection = True  # no Content-Length: only closing tells EventSource
@@ -1268,7 +1273,7 @@ class _Handler(BaseHTTPRequestHandler):
         d = self._resolve_dir(key, wid, json_errors=True)
         if d is None:
             return
-        if not _owns_thread(d, qid, self._hosted_session()) or not self.server.cw_daemon.cancel(key, wid, qid):
+        if not self._owns(d, qid) or not self.server.cw_daemon.cancel(key, wid, qid):
             self._send_json(404, {"error": "turn not running"})
             return
         self._send_json(200, {"ok": True})
@@ -1283,7 +1288,7 @@ class _Handler(BaseHTTPRequestHandler):
         if d is None:
             return
         o = next((o for o in cw_ask.read_outcomes(d) if o["oid"] == oid), None)
-        if o is None or not _owns_thread(d, o["thread_id"], self._hosted_session()):
+        if o is None or not self._owns(d, o["thread_id"]):
             self._send_json(404, {"error": "outcome not found"})
             return
         payload = o.get("payload") or {}
@@ -1323,7 +1328,7 @@ class _Handler(BaseHTTPRequestHandler):
         if d is None:
             return
         o = next((o for o in cw_ask.read_outcomes(d) if o["oid"] == oid), None)
-        if o is not None and not _owns_thread(d, o["thread_id"], self._hosted_session()):
+        if o is not None and not self._owns(d, o["thread_id"]):
             self._send_json(404, {"error": "outcome not found"})
             return
         try:
@@ -1378,11 +1383,23 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(resolved, bool):
             self._send_json(400, {"error": "resolved must be a boolean"})
             return
-        if tid not in cw_ask.read_threads(d) or not _owns_thread(d, tid, self._hosted_session()):
+        if tid not in cw_ask.read_threads(d) or not self._owns(d, tid):
             self._send_json(404, {"error": "thread not found"})
             return
         cw_ask.append_resolve(d, tid, resolved, on_event=self._emitter(key, wid))
         self._send_json(200, {"ok": True})
+
+    def _hosted_thread_refused(self, d):
+        session = self._hosted_session()
+        if not session:
+            return False
+        if not self._repo_access(d)["thread"]:
+            self._send_json(403, {"error": "you need push or triage access to start threads on this repo"})
+            return True
+        if cw_ask.tokens_today(session.user_id) >= cw_ask.DAILY_THREAD_TOKENS:
+            self._send_json(429, {"error": "daily thread budget used up", "remedy": "try again tomorrow"})
+            return True
+        return False
 
     def _route_comment(self, key, wid, text_key):
         if not self._check_host() or not self._check_token_header() or not self._check_origin():
@@ -1393,14 +1410,9 @@ class _Handler(BaseHTTPRequestHandler):
         d = self._resolve_dir(key, wid, json_errors=True)
         if d is None:
             return
+        if self._hosted_thread_refused(d):
+            return
         session = self._hosted_session()
-        if session:
-            if not self._repo_access(d)["thread"]:
-                self._send_json(403, {"error": "you need push or triage access to start threads on this repo"})
-                return
-            if cw_ask.tokens_today(session.user_id) >= cw_ask.DAILY_THREAD_TOKENS:
-                self._send_json(429, {"error": "daily thread budget used up", "remedy": "try again tomorrow"})
-                return
         try:
             payload = json.loads(raw) if raw else {}
         except ValueError:
@@ -1415,7 +1427,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if own and own[0]["kind"] == "thread" and not any(
                 n.get("id") == own[0]["note_id"] and cw_ask.is_root_thread(n)
-                for n in cw_ask._state_notes(d, session.user_id if session else None)):
+                for n in cw_ask._state_notes(d, self._uid(session))):
             self._send_json(400, {"error": "bad anchor: not a GitHub review thread on this PR",
                                    "remedy": "reload the page and comment on a thread again"})
             return
@@ -1458,7 +1470,7 @@ class _Handler(BaseHTTPRequestHandler):
             anchors = own
         anchor = anchors[0] if anchors else cw_ask.FREE_ANCHOR
         try:
-            cw_ask.build_prompt(d, anchor, text, thread_id, anchors=anchors, owner=session.user_id if session else None)
+            cw_ask.build_prompt(d, anchor, text, thread_id, anchors=anchors, owner=self._uid(session))
         except cw_store.CWError as e:
             self._send_json(400, {"error": str(e), "remedy": e.remedy})
             return
@@ -1471,7 +1483,7 @@ class _Handler(BaseHTTPRequestHandler):
         thread_id = thread_id or qid
         try:
             self.server.cw_daemon.start_ask(key, wid, d, qid, thread_id, anchor, text, anchors=anchors,
-                                            mode=mode, owner=session.user_id if session else None)
+                                            mode=mode, owner=self._uid(session))
         except cw_ask.ThreadLimit as e:
             self._send_json(429, {"error": str(e), "remedy": e.remedy})
             return
@@ -1683,7 +1695,7 @@ class _Handler(BaseHTTPRequestHandler):
         if too_big:
             return
         d = self._resolve_dir(key, wid, json_errors=True)
-        if d is None:
+        if d is None or self._hosted_thread_refused(d):
             return
         try:
             payload = json.loads(raw) if raw else {}
@@ -1704,8 +1716,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         session = self._hosted_session()
         status, resolution = daemon.start_resolve_thread(
-            key, wid, d, thread_id, lambda m: self._render_page(d, m, key, wid),
-            owner=session.user_id if session else None)
+            key, wid, d, thread_id, lambda m: render_page(daemon, d, m, key, wid),
+            owner=self._uid(session))
         self._send_json(200 if status == "done" else 202,
                         {"thread_id": thread_id, "status": status, "resolution": resolution})
 
@@ -2053,7 +2065,7 @@ class _Handler(BaseHTTPRequestHandler):
                     body = {"ok": False, "partial": True, "results": results,
                             "delivered": len(delivered_ids), "failed": failures,
                             "in_review": total, "reset": reset}
-                    meta2, render_error = self._render_page(d, meta, key, wid, sp)
+                    meta2, render_error = self._render_page(d, meta, key, wid)
                     if render_error:
                         body["render_error"] = render_error
                     else:
@@ -2088,7 +2100,7 @@ class _Handler(BaseHTTPRequestHandler):
                     record({"kind": "resolve", "id": item["thread_id"], "ok": result.returncode == 0,
                             "error": err_of(result)})
 
-                meta2, render_error = self._render_page(d, meta, key, wid, sp)
+                meta2, render_error = self._render_page(d, meta, key, wid)
                 if render_error:
                     self._send_json(200, {"ok": False, "results": results, "render_error": render_error})
                     return
@@ -2184,7 +2196,7 @@ class _Handler(BaseHTTPRequestHandler):
                     emit("posted", {"kind": "note", "id": note_id, "ok": True, "state": "posted"})
                 else:
                     emit("posted", {"kind": "resolve", "id": note.get("gh_thread_id"), "ok": True})
-                meta2, render_error = self._render_page(d, meta, key, wid, sp)
+                meta2, render_error = self._render_page(d, meta, key, wid)
         if render_error:
             done["render_error"] = render_error
         else:
@@ -2252,7 +2264,7 @@ class _Handler(BaseHTTPRequestHandler):
         """A user's state.json sits in users/<id>/, away from raw.diff, which notes.py looks for beside it."""
         return [] if sp.parent == d else ["--diff", str(d / "raw.diff")]
 
-    def _render_page(self, d, meta, key, wid, sp=None):
+    def _render_page(self, d, meta, key, wid):
         session = self._hosted_session()
         if session:
             cw_store.split_user_state(d, session)
@@ -2705,7 +2717,7 @@ class Daemon:
                 meta = cw_store.read_meta(d) or {}
                 agent = cw_llm.valid_agent(meta.get("claude"))
                 confine = None if owner is None else cw_llm.hosted_confine_prefix(
-                    d, cw_store.user_dir(d, SimpleNamespace(user_id=owner)),
+                    d, cw_store.user_dir(d, owner),
                     config_dir=agent and agent["config_dir"])
                 resolution = applied or cw_run.resolve_one_thread(
                     d, meta, cw_store.load_config(), thread_id, confine=confine)

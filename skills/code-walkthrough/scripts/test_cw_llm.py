@@ -839,3 +839,21 @@ def test_hosted_worker_cannot_read_anything_but_its_allowlist(tmp_path, monkeypa
         assert run(f"ls {gone}").returncode != 0, gone
     (d / "head" / "pat").symlink_to(secrets["pat"])
     assert run(f"cat {d}/head/pat").returncode != 0
+
+
+def test_hosted_confine_prefix_argv_binds_only_the_users_own_config_dir(tmp_path, monkeypatch):
+    home, store = tmp_path / "home", tmp_path / "store"
+    d = store / "walkthroughs" / "k" / "w1"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ok")
+    prefix = cw_llm.hosted_confine_prefix(d, d / "users" / "1")
+
+    assert "--clearenv" in prefix and prefix.index("--clearenv") < prefix.index("--setenv")
+    setenvs = [prefix[i + 1] for i, a in enumerate(prefix) if a == "--setenv"]
+    assert "GH_TOKEN" not in setenvs and "ghp_secret" not in prefix and "ANTHROPIC_API_KEY" in setenvs
+    binds = [(a, prefix[i + 1]) for i, a in enumerate(prefix) if a in ("--bind", "--ro-bind", "--ro-bind-try")]
+    assert not [src for _flag, src in binds if src in (str(store), str(store / "walkthroughs"), str(d.parent))], \
+        "the store root is never bound"
+    rw = {src for flag, src in binds if flag == "--bind"}
+    assert rw == {str(d / "users" / "1" / "claude")}

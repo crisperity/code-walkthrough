@@ -74,11 +74,12 @@ same palette and `[` and `]` step through the stack.
 The daemon listens on port 27183 by default so bookmarks and an installed app keep working across
 restarts; set `"port"` in `config.json` to change it. If that port is taken it tries the previous
 port from `server.json`, then a random one, and logs the fallback to `server.log`. The first page
-load with a valid `?k=` sets an HttpOnly `cw_k` cookie (one year, `SameSite=Strict`) that
-authorizes later page and event GETs without the token in the URL. Every POST still needs the
-`X-CW-Token` header. Accepted risk: the cookie is not scoped to a port, so other servers on
-127.0.0.1 see it, and anyone who grabs the port while the daemon is down gets it on the next visit.
-Processes of the same user can already read the token file.
+load with a valid `?k=` sets an HttpOnly `cw_k_<port>` cookie (`<port>` is the daemon's port),
+with `Path=/` and `SameSite=Strict`. It has no `Max-Age` or `Expires`, so it is a session cookie
+and the browser drops it on exit. It authorizes later page and event GETs without the token in the
+URL. Every POST still needs the `X-CW-Token` header. Accepted risk: browsers do not scope cookies
+by port, so other servers on 127.0.0.1 see it, and anyone who grabs the port while the daemon is
+down gets it on the next visit. Processes of the same user can already read the token file.
 
 The daemon exits after 45 minutes idle (`CW_IDLE_S`, in seconds). `cw_mcp.py open` starts it again
 and opens the index; `--print` only prints the URL.

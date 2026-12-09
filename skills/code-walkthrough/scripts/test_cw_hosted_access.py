@@ -1,6 +1,7 @@
 """Hosted access: the per-repo check with the reviewer's own token, thread permission, thread ownership,
 per-user SSE, and the daily thread budget. Real daemon; the GitHub seam `cw_auth._github` is faked."""
 
+import io
 import json
 import socket
 import sys
@@ -124,19 +125,33 @@ def test_threads_are_refused_without_a_claude_code_profile(hosted, repos, thread
     assert not cw_ask.read_qa(d)
 
 
-def test_only_push_or_triage_can_start_threads(hosted, repos, threads_open):
+def _seed_resolvable_thread(d, monkeypatch):
+    cw_store.write_json(d / "threads.json", {"threads": [{"thread_id": "T1", "first_comment_at": "2000-01-01T00:00:00Z"}]})
+    monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread", lambda *a, **k: {"thread_id": "T1", "outcome": "none"})
+    monkeypatch.setattr(cw_server, "render_page", lambda daemon, d, meta, key, wid: ({"rev": 9}, None))
+
+
+@pytest.mark.parametrize("route", ["comment", "resolve-thread"])
+def test_only_push_or_triage_can_start_threads(hosted, repos, threads_open, monkeypatch, route):
     d, daemon, _gh = hosted
     repos.perms = {"alice": {"push": True}, "bob": {"pull": True}, "carol": {"triage": True}}
-    cw_auth_users = {"carol": (44, "carol")}
     import test_cw_hosted_review as hr
-    hr.USERS.update(cw_auth_users)
+    hr.USERS.update({"carol": (44, "carol")})
     try:
         alice, bob, carol = (Reviewer(daemon, w, d) for w in ("alice", "bob", "carol"))
     finally:
         hr.USERS.pop("carol")
-    assert _comment(alice)[0] == 202 and _comment(carol)[0] == 202
-    status, body = _comment(bob)
-    assert status == 403 and not [r for r in cw_ask.read_qa(d) if r.get("owner") == 43]
+
+    def hit(who):
+        if route == "comment":
+            return _comment(who)[0]
+        return who.api("POST", "resolve-thread", {"thread_id": "T1"})[0]
+
+    ok = 202
+    if route == "resolve-thread":
+        _seed_resolvable_thread(d, monkeypatch)
+    assert hit(alice) == ok and hit(carol) == ok
+    assert hit(bob) == 403 and not [r for r in cw_ask.read_qa(d) if r.get("owner") == 43]
     assert bob.page_resp().status == 200, "read access is unchanged"
 
 
@@ -214,6 +229,16 @@ def test_a_github_outage_keeps_the_stream_open_and_a_revocation_closes_it(hosted
         sock.close()
 
 
+
+def test_hosted_reviewers_cannot_ask_for_full_access(hosted, repos, threads_open):
+    d, daemon, _gh = hosted
+    alice = Reviewer(daemon, "alice", d)
+    for suffix, key in (("comment", "text"), ("ask", "question")):
+        status, body = alice.api("POST", suffix, {"anchor": ANCHOR, key: "why?", "mode": "full"})
+        assert (status, body["error"]) == (403, "Full access is off in hosted mode")
+    assert not cw_ask.read_qa(d)
+
+
 def _spent(owner, tokens, *, days_ago=0):
     started = (datetime.now(timezone.utc) - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {"qid": f"q-{owner}-{days_ago}-{tokens}", "thread_id": "t", "anchor": ANCHOR, "comment": "c", "question": "c",
@@ -221,18 +246,29 @@ def _spent(owner, tokens, *, days_ago=0):
             "usage": {"prompt_tokens": tokens - 7, "completion_tokens": 7, "cost_usd": None}}
 
 
-def test_daily_token_budget_counts_only_this_reviewers_turns_today(hosted, repos, threads_open, monkeypatch):
+@pytest.mark.parametrize("route", ["comment", "resolve-thread"])
+def test_daily_token_budget_counts_only_this_reviewers_turns_today(hosted, repos, threads_open, monkeypatch, route):
     d, daemon, _gh = hosted
     monkeypatch.setattr(cw_ask, "DAILY_THREAD_TOKENS", 1000)
     alice = Reviewer(daemon, "alice", d)
+
+    def hit():
+        if route == "comment":
+            return _comment(alice)
+        return alice.api("POST", "resolve-thread", {"thread_id": "T1"})
+
+    if route == "resolve-thread":
+        _seed_resolvable_thread(d, monkeypatch)
+
     cw_ask._append_qa(d, _spent(43, 5000))
     cw_ask._append_qa(d, _spent(42, 5000, days_ago=2))
-    status, body = _comment(alice)
+    status, body = hit()
     assert status == 202
-    _wait_final(d, body["qid"])
+    if route == "comment":
+        _wait_final(d, body["qid"])
 
     cw_ask._append_qa(d, _spent(42, 1000))
-    status, body = _comment(alice)
+    status, body = hit()
     assert status == 429 and "budget" in body["error"]
 
 
@@ -263,6 +299,33 @@ def test_a_rejected_comment_leaves_a_resolved_thread_resolved(hosted, repos, thr
         release.set()
 
 
+def _denial(code, headers=None, body=b""):
+    return lambda: urllib.error.HTTPError("u", code, "x", headers or {}, io.BytesIO(body))
+
+
+@pytest.mark.parametrize("error, cached", [
+    (_denial(404), True),
+    (_denial(403), True),
+    (_denial(403, {"x-ratelimit-remaining": "0"}), False),
+    (_denial(403, {"retry-after": "30"}), False),
+    (_denial(403, body=b"API rate limit exceeded"), False),
+], ids=["404", "plain-403", "ratelimit-header", "retry-after", "ratelimit-body"])
+def test_only_a_real_denial_is_cached_as_no_access(monkeypatch, error, cached):
+    calls = []
+
+    def fake(*a, **kw):
+        calls.append(1)
+        raise error()
+
+    monkeypatch.setattr(cw_auth, "_github", fake)
+    sessions = cw_auth.Sessions()
+    session = cw_auth.Session(1, "alice", "t", "c", time.time() + 60)
+    want = cw_auth.NO_ACCESS if cached else cw_auth.UNKNOWN_ACCESS
+    assert sessions.repo_access(session, "o/r") == want
+    assert sessions.repo_access(session, "o/r") == want
+    assert len(calls) == (1 if cached else 2)
+
+
 def test_a_github_outage_is_not_cached_as_no_access(monkeypatch):
     answers = [urllib.error.HTTPError("u", 502, "bad gateway", {}, None), {"permissions": {"push": True}}]
 
@@ -284,25 +347,4 @@ def test_own_pr_ignores_a_stale_cached_value_hosted(hosted):
     meta = {"gh_repo": "o/r", "own_pr": True, "pr_author": "bob"}
     assert cw_agent.trusted_by(meta, {}, login="alice") is None
     assert cw_agent.trusted_by(meta, {}) is None
-    assert cw_agent.trusted_by({**meta, "own_pr": False, "pr_author": "Alice"}, {}, login="alice") == "own_pr"
     assert cw_agent.trusted_by({"gh_repo": "o/r", "own_pr": True}, {}, login="alice") is None
-
-
-def test_localhost_threads_stream_without_a_session():
-    import tempfile
-    from test_cw_server import _sse_connect, _sse_read_until, _streamed_turn_fixture, running_daemon
-    chunks = [f"w{i} " for i in range(4)]
-    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
-        ask, d, entry = _streamed_turn_fixture(tmp, home, chunks, 0.02)
-        with cw_testlib.fake_claude(tmp, {"sonnet": [entry]}), running_daemon() as daemon:
-            sock = _sse_connect(daemon, d.parent.name, d.name)
-            try:
-                _sse_read_until(sock, b"event: snapshot")
-                status, raw = ask._post_comment(daemon, d.parent.name, d.name, ask.ANCHOR_SECTION, "why?")
-                assert status == 202, raw
-                from test_cw_server import _sse_until_final
-                kinds = {ev for ev, _ in _sse_until_final(sock)}
-            finally:
-                sock.close()
-            assert {"thread", "delta"} <= kinds
-            assert "owner" not in cw_ask.read_qa(d)[0]

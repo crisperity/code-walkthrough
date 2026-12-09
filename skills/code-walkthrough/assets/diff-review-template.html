@@ -2304,6 +2304,7 @@ if(window.CW_LIVE){
   }
 
   let putNotesTimer=null;
+  let putInFlight=null;
   function draftNotesPayload(){
     return {notes:state.notes.filter(n=>n.origin==='local'&&n.state==='draft')};
   }
@@ -2322,20 +2323,23 @@ if(window.CW_LIVE){
   }
   function schedulePutNotes(){
     if(putNotesTimer) clearTimeout(putNotesTimer);
-    putNotesTimer=setTimeout(()=>{ putNotesTimer=null; putNotesNow(false); },500);
+    putNotesTimer=setTimeout(()=>{
+      putNotesTimer=null; const p=putNotesNow(false); putInFlight=p;
+      p.then(()=>{ if(putInFlight===p) putInFlight=null; });
+    },500);
   }
   function flushPutNotes(){
     if(putNotesTimer){ clearTimeout(putNotesTimer); putNotesTimer=null; }
     return putNotesNow(true);
   }
   if(window.CW_LIVE){
-    window.addEventListener('pagehide',()=>{ if(putNotesTimer) flushPutNotes(); });
+    window.addEventListener('pagehide',()=>{ if(putNotesTimer||putInFlight) flushPutNotes(); });
     // Exposed on window: the end-of-body live script is a separate top-level IIFE, out of
     // this one's scope.
     window.__cwFlushPutNotes=flushPutNotes;
     // Send only what is still debounced: an always-send would overwrite drafts the server just
     // re-anchored with this page's stale copy.
-    window.__cwFlushPendingPut=()=>putNotesTimer ? flushPutNotes() : Promise.resolve();
+    window.__cwFlushPendingPut=()=>putNotesTimer ? flushPutNotes() : (putInFlight||Promise.resolve());
   }
   window.__cwMdEl=mdEl;
 

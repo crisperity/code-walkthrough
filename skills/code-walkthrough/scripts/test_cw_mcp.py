@@ -790,7 +790,7 @@ def test_mcp_switches_to_a_newer_plugin_install_and_replays_the_request():
         assert out[2]["result"]["tools"] and str(new) in proc.stderr
 
 
-def test_outcomes_user_dir_is_where_replaces_drafts_are_looked_up(monkeypatch):
+def test_outcomes_user_dir_is_where_replaces_drafts_are_looked_up():
     with tempfile.TemporaryDirectory() as tmp:
         d, ud = Path(tmp), Path(tmp) / "users" / "5"
         (d / "turns").mkdir()
@@ -803,7 +803,6 @@ def test_outcomes_user_dir_is_where_replaces_drafts_are_looked_up(monkeypatch):
         assert cw_mcp.accept_outcome(d, "q1", "post_draft_comments", args("n-1"), user_dir=str(ud))[0]
         ok, msg = cw_mcp.accept_outcome(d, "q1", "post_draft_comments", args("n-2"), user_dir=str(ud))
         assert not ok and "replaces must be" in msg
-        got = []
-        monkeypatch.setattr(cw_mcp, "cmd_outcomes", lambda *a, **k: got.append(k) or 0)
-        cw_mcp.main(["outcomes", "--dir", str(d), "--qid", "q1", "--user-dir", str(ud)])
-        assert got == [{"user_dir": str(ud)}]
+        config = cw_mcp.outcome_mcp_config(d, "q1", user_dir=ud)
+        args = config["mcpServers"]["cw"]["args"]
+        assert args[args.index("--user-dir") + 1] == str(ud)

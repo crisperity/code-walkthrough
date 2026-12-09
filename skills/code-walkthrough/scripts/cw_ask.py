@@ -21,9 +21,9 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
+import cw_index  # noqa: E402
 import cw_llm  # noqa: E402
 import cw_mcp  # noqa: E402
 import cw_run  # noqa: E402
@@ -46,10 +46,8 @@ DELTA_INTERVAL_S = 0.1
 DETAIL_MAX = 200
 MCP_PREFIX = "mcp__cw__"
 THREAD_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-try:
-    DAILY_THREAD_TOKENS = int(os.environ.get("CW_DAILY_THREAD_TOKENS") or 2_000_000)
-except ValueError:
-    DAILY_THREAD_TOKENS = 2_000_000
+_daily = os.environ.get("CW_DAILY_THREAD_TOKENS", "").strip()
+DAILY_THREAD_TOKENS = int(_daily) if _daily.isdecimal() and int(_daily) > 0 else 2_000_000
 MAX_INFLIGHT_THREADS = 2
 
 
@@ -276,9 +274,13 @@ def tokens_today(owner):
     total = 0
     # ponytail: reads every qa.jsonl in the store per ask; a per-day ledger if the store grows large
     for qa in cw_store.store_root().glob("*/*/qa.jsonl"):
+        try:
+            if qa.stat().st_mtime < midnight.timestamp():
+                continue
+        except OSError:
+            continue
         for r in read_qa(qa.parent):
-            started = str(r.get("started_at") or "")
-            if r.get("owner") == owner and started and datetime.fromisoformat(started.replace("Z", "+00:00")) >= midnight:
+            if r.get("owner") == owner and r.get("started_at") and cw_index._ts(r["started_at"]) >= midnight:
                 usage = r.get("usage") or {}
                 total += (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
     return total
@@ -309,7 +311,7 @@ class OutcomeError(cw_store.CWError):
 
 def _state_notes(d, owner=None):
     if owner is not None:
-        notes_ = cw_store.user_notes(d, SimpleNamespace(user_id=owner))
+        notes_ = cw_store.user_notes(d, owner)
     else:
         notes_ = (cw_store.read_json(Path(d) / "state.json") or {}).get("notes", [])
     return [n for n in notes_ if isinstance(n, dict)]
@@ -1123,7 +1125,7 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
     if full:
         system += "\n\n" + (SKILL_DIR / "prompts" / "agent.md").read_text()
     owner = record.get("owner")
-    ud = cw_store.user_dir(d, SimpleNamespace(user_id=owner)) if owner is not None else None
+    ud = cw_store.user_dir(d, owner) if owner is not None else None
     if ud and (full or not cw_llm.hosted_confinement_available()):
         raise cw_store.CWError("threads need bwrap on this host")
     mcp_config = cw_mcp.outcome_mcp_config(d, qid, mode, user_dir=ud)

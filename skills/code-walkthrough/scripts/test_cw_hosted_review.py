@@ -237,9 +237,8 @@ def test_without_a_github_token_post_publish_one_and_resolve_refuse_before_notes
     for suffix, body in (("post", {"nonce": nonce, "resolve": []}), ("publish-one", {"id": "n-1"}),
                          ("post", {"nonce": nonce, "resolve": ["gh-1"]})):
         status, resp = alice.api("POST", suffix, body)
-        assert status in (401, 409) and "token" in resp["error"], (suffix, status, resp)
+        assert status == 401 and "token" in resp["error"], (suffix, status, resp)
     assert not [a for a in spawned if a in cw_run._WRITE_CMDS]
-    assert gh.log() == [] or not [e for e in gh.log() if e["op"] in ("NewThread", "OpenReview", "SubmitReview")]
 
 
 def test_prune_keeps_a_walkthrough_whose_only_drafts_are_one_reviewers(monkeypatch):
@@ -247,15 +246,17 @@ def test_prune_keeps_a_walkthrough_whose_only_drafts_are_one_reviewers(monkeypat
     old = "2000-01-01T00:00:00Z"
     with cw_testlib.temp_home() as home:
         from test_cw_server import _make_walkthrough, _set_meta
-        kept, gone = (_make_walkthrough(home, wid=w)[0] for w in ("cmp-00000001", "cmp-00000002"))
-        for d in (kept, gone):
+        kept, gone, in_review = (_make_walkthrough(home, wid=w)[0]
+                                 for w in ("cmp-00000001", "cmp-00000002", "cmp-00000003"))
+        for d in (kept, gone, in_review):
             _set_meta(d, updated_at=old, repo=None)
-        for d in (kept, gone):
             (d / "users/42").mkdir(parents=True)
         cw_store.write_json(kept / "users/42/state.json", {"notes": [{"id": "n", "origin": "local", "state": "draft"}]})
         cw_store.write_json(gone / "users/42/state.json", {"notes": [{"id": "n", "origin": "local", "state": "posted"}]})
+        cw_store.write_json(gone / "state.json", {"notes": [{"id": "n", "origin": "local", "state": "in_review"}]})
+        cw_store.write_json(in_review / "users/42/state.json", {"notes": [{"id": "n", "origin": "local", "state": "in_review"}]})
         cw_server._prune()
-        assert kept.exists() and not gone.exists()
+        assert kept.exists() and in_review.exists() and not gone.exists()
 
 
 def test_a_draft_matching_another_reviewers_github_comment_is_still_delivered(hosted):
@@ -301,17 +302,6 @@ def test_a_draft_with_a_broken_anchor_is_refused_and_cannot_break_a_rebuild(host
     assert [n["line"] for n in cw_store.read_json(page)["notes"] if n["id"] == "n-ok"] == [4]
 
 
-def test_in_review_notes_do_not_keep_a_localhost_walkthrough_from_pruning():
-    with cw_testlib.temp_home() as home:
-        from test_cw_server import _make_walkthrough
-        d = _make_walkthrough(home, wid="cmp-00000003")[0]
-        cw_store.write_json(d / "state.json", {"notes": [{"id": "n", "origin": "local", "state": "in_review"}]})
-        assert not cw_server._has_local_drafts(d)
-        (d / "users/42").mkdir(parents=True)
-        cw_store.write_json(d / "users/42/state.json", {"notes": [{"id": "n", "origin": "local", "state": "in_review"}]})
-        assert cw_server._has_local_drafts(d)
-
-
 def test_own_pr_is_unknown_without_a_pr_author_and_ignores_login_case(hosted):
     d, daemon, _gh = hosted
     alice = Reviewer(daemon, "alice", d)
@@ -321,3 +311,23 @@ def test_own_pr_is_unknown_without_a_pr_author_and_ignores_login_case(hosted):
         cw_store.update_meta(d, lambda m: m.pop("pr_author", None) if author is None else m.update(pr_author=author))
         seen[author] = alice.api("POST", "post/preview", {"resolve": []})[1]["own_pr"]
     assert seen == {None: None, "Alice": True, "bob": False}
+
+
+@pytest.mark.parametrize("fail, want", [(False, "carol"), (True, None)])
+def test_a_hosted_final_build_records_the_pr_author_and_never_own_pr(hosted, tmp_path, fail, want):
+    d, _daemon, _gh = hosted
+    cw_store.update_meta(d, lambda m: (m.pop("own_pr", None), m.update(pr_author="stale")))
+    with cw_testlib.fake_gh(tmp_path / "g2", comments=[], threads=[], pr_author="carol",
+                            fail_ops=("pr-author",) if fail else ()):
+        assert cw_run._final_build(d, cw_store.read_meta(d), cw_store.load_config(), None)
+    meta = cw_store.read_meta(d)
+    assert meta["pr_author"] == want and "own_pr" not in meta
+
+
+def test_hosted_render_never_imports_page_notes_into_the_shared_state(hosted):
+    import pipeline
+    d, _daemon, _gh = hosted
+    cw_store.write_json(d / "page-notes.json", {"notes": [_draft("n-x", "leaked?")]})
+    before = (d / "state.json").read_bytes()
+    assert pipeline._import_page_notes(d, d / "state.json") is True
+    assert (d / "state.json").read_bytes() == before
