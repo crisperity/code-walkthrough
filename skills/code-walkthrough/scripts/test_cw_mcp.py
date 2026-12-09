@@ -788,3 +788,22 @@ def test_mcp_switches_to_a_newer_plugin_install_and_replays_the_request():
         assert out[1]["method"] == "notifications/tools/list_changed"
         assert out[0]["result"]["capabilities"]["tools"]["listChanged"] is True
         assert out[2]["result"]["tools"] and str(new) in proc.stderr
+
+
+def test_outcomes_user_dir_is_where_replaces_drafts_are_looked_up(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmp:
+        d, ud = Path(tmp), Path(tmp) / "users" / "5"
+        (d / "turns").mkdir()
+        ud.mkdir(parents=True)
+        (d / "raw.diff").write_text(DIFF)
+        cw_store.write_json(d / "turns" / "q1.anchor.json", {**_draft_doc(), "anchor": {"kind": "free"}, "anchors": []})
+        cw_store.write_json(ud / "state.json", {"notes": [{"id": "n-1", "origin": "local", "state": "draft"}]})
+        cw_store.write_json(d / "state.json", {"notes": [{"id": "n-2", "origin": "local", "state": "draft"}]})
+        args = lambda rid: {"comments": [_dc(replaces=rid)]}  # noqa: E731
+        assert cw_mcp.accept_outcome(d, "q1", "post_draft_comments", args("n-1"), user_dir=str(ud))[0]
+        ok, msg = cw_mcp.accept_outcome(d, "q1", "post_draft_comments", args("n-2"), user_dir=str(ud))
+        assert not ok and "replaces must be" in msg
+        got = []
+        monkeypatch.setattr(cw_mcp, "cmd_outcomes", lambda *a, **k: got.append(k) or 0)
+        cw_mcp.main(["outcomes", "--dir", str(d), "--qid", "q1", "--user-dir", str(ud)])
+        assert got == [{"user_dir": str(ud)}]

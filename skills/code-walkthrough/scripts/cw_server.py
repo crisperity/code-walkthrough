@@ -27,6 +27,7 @@ import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 import cw_agent  # noqa: E402
@@ -682,7 +683,15 @@ _ASK_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/ask$")
 _COMMENT_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/comment$")
 _RESOLVE_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/threads/([^/]+)/resolve$")
 _CANCEL_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/comment/(t?q-[0-9a-f]{8})/cancel$")
-_OUTCOME_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/outcomes/(o-[0-9a-f]{8})/(dismiss|edit|keep|verbatim|revert|reapply|show|run|stop|discard|handover)$")
+_OUTCOME_VERBS = ("dismiss", "edit", "keep", "verbatim", "revert", "reapply", "show", "run", "stop", "discard", "handover")
+_HOSTED_OUTCOME_VERBS = ("dismiss", "show")
+
+
+def _outcome_re(verbs):
+    return re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/outcomes/(o-[0-9a-f]{8})/(" + "|".join(verbs) + ")$")
+
+
+_OUTCOME_RE = _outcome_re(_OUTCOME_VERBS)
 _QA_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/qa$")
 _POST_PREVIEW_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/post/preview$")
 _POST_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/post$")
@@ -705,6 +714,28 @@ _HOSTED = {"GET": re.compile("|".join([
     "PUT": re.compile(_NOTES_RE.pattern),
     "POST": re.compile("|".join([re.escape(_CI_BUILD), _POST_PREVIEW_RE.pattern, _POST_RE.pattern,
                                  _PUBLISH_ONE_RE.pattern]))}
+
+_HOSTED_OUTCOME_RE = _outcome_re(_HOSTED_OUTCOME_VERBS)
+# Only served hosted when thread workers can be confined; see _hosted_denies.
+_HOSTED_THREADS = {
+    "GET": re.compile(_QA_RE.pattern),
+    "POST": re.compile("|".join(rx.pattern for rx in (
+        _ASK_RE, _COMMENT_RE, _CANCEL_RE, _RESOLVE_RE, _RESOLVE_THREAD_RE, _HOSTED_OUTCOME_RE)))}
+NO_BWRAP_MSG = "threads need bwrap on this host"
+NO_CLAUDE_PROFILE_MSG = "hosted threads need a claude-code profile"
+
+
+def _hosted_threads_refusal():
+    if not cw_llm.hosted_confinement_available():
+        return NO_BWRAP_MSG
+    config = cw_store.load_config()
+    try:
+        profiles = [cw_store.role_profile(config, role) for role in ("thread", "analysis")]
+    except cw_store.CWError:
+        profiles = [None]
+    if any(p is None or p.get("kind") != "claude-code" for p in profiles):
+        return NO_CLAUDE_PROFILE_MSG
+    return None
 
 THREAD_TURN_CAP = 20
 TRIAGE_CAP = 30
@@ -933,10 +964,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _hosted_denies(self, method, path):
         rx = _HOSTED.get(method)
-        if self.server.cw_daemon.hosted and not (rx and rx.fullmatch(path)):
-            self._tracked(lambda: self._send_text(404, "not found"))
+        if not self.server.cw_daemon.hosted or (rx and rx.fullmatch(path)):
+            return False
+        threads = _HOSTED_THREADS.get(method)
+        if threads and threads.fullmatch(path):
+            refusal = _hosted_threads_refusal()
+            if refusal is None:
+                return False
+            self._tracked(lambda: self._send_json(503, {"error": refusal}))
             return True
-        return False
+        self._tracked(lambda: self._send_text(404, "not found"))
+        return True
 
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
@@ -1376,7 +1414,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(e), "remedy": e.remedy})
             return
         if own and own[0]["kind"] == "thread" and not any(
-                n.get("id") == own[0]["note_id"] and cw_ask.is_root_thread(n) for n in cw_ask._state_notes(d)):
+                n.get("id") == own[0]["note_id"] and cw_ask.is_root_thread(n)
+                for n in cw_ask._state_notes(d, session.user_id if session else None)):
             self._send_json(400, {"error": "bad anchor: not a GitHub review thread on this PR",
                                    "remedy": "reload the page and comment on a thread again"})
             return
@@ -1390,12 +1429,15 @@ class _Handler(BaseHTTPRequestHandler):
         if mode not in (None, "review", "full"):
             self._send_json(400, {"error": "bad mode", "remedy": "omit mode or send review or full"})
             return
+        if session and mode == "full":
+            self._send_json(403, {"error": "Full access is off in hosted mode", "remedy": "use Review mode"})
+            return
         if mode != "review":
             refusal = self._full_refusal(d)
             if mode == "full" and refusal:
                 self._send_json(*refusal)
                 return
-            mode = "review" if refusal else "full"
+            mode = "review" if refusal or session else "full"
         thread_id = payload.get("thread_id")
         if thread_id is not None:
             if not isinstance(thread_id, str) or not cw_ask.THREAD_RE.fullmatch(thread_id):
@@ -1416,7 +1458,7 @@ class _Handler(BaseHTTPRequestHandler):
             anchors = own
         anchor = anchors[0] if anchors else cw_ask.FREE_ANCHOR
         try:
-            cw_ask.build_prompt(d, anchor, text, thread_id, anchors=anchors)
+            cw_ask.build_prompt(d, anchor, text, thread_id, anchors=anchors, owner=session.user_id if session else None)
         except cw_store.CWError as e:
             self._send_json(400, {"error": str(e), "remedy": e.remedy})
             return
@@ -2661,7 +2703,12 @@ class Daemon:
             error = None
             try:
                 meta = cw_store.read_meta(d) or {}
-                resolution = applied or cw_run.resolve_one_thread(d, meta, cw_store.load_config(), thread_id)
+                agent = cw_llm.valid_agent(meta.get("claude"))
+                confine = None if owner is None else cw_llm.hosted_confine_prefix(
+                    d, cw_store.user_dir(d, SimpleNamespace(user_id=owner)),
+                    config_dir=agent and agent["config_dir"])
+                resolution = applied or cw_run.resolve_one_thread(
+                    d, meta, cw_store.load_config(), thread_id, confine=confine)
                 with cw_store.dir_lock(d):
                     meta2, render_error = render(cw_store.read_meta(d) or meta)
                 if render_error:

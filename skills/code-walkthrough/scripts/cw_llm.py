@@ -9,6 +9,7 @@ Stdlib only, no network except the configured profile's base_url.
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -281,7 +282,7 @@ def claude_usage(parsed):
     }
 
 
-def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300):
+def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300, confine=None):
     if not cwd or not Path(cwd).is_dir():
         raise LLMError(
             "cwd is not a directory", kind="config",
@@ -295,6 +296,8 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
     ]
     if schema:
         argv.append(f"--json-schema={json.dumps(schema)}")
+    if confine:
+        argv = confine + argv
 
     sem = _current_semaphore()
     sem.acquire()
@@ -575,19 +578,23 @@ _confined_lock = threading.Lock()
 CONFINEMENT_RETRY_S = 60
 
 
-def confinement_available(run=subprocess.run, clock=time.monotonic):
+def _cached_probe(state, probe, run, clock):
     # A failed probe may be transient (timeout), so it is retried after a minute; success is final.
-    if _confined["ok"]:
+    if state["ok"]:
         return True
     with _confined_lock:
-        if _confined["ok"]:
+        if state["ok"]:
             return True
-        failed_at = _confined["failed_at"]
+        failed_at = state["failed_at"]
         if failed_at is not None and clock() - failed_at < CONFINEMENT_RETRY_S:
             return False
-        _confined["ok"] = _probe_confinement(run)
-        _confined["failed_at"] = None if _confined["ok"] else clock()
-        return _confined["ok"]
+        state["ok"] = probe(run)
+        state["failed_at"] = None if state["ok"] else clock()
+        return state["ok"]
+
+
+def confinement_available(run=subprocess.run, clock=time.monotonic):
+    return _cached_probe(_confined, _probe_confinement, run, clock)
 
 
 def _probe_confinement(run):
@@ -603,6 +610,97 @@ def _probe_confinement(run):
             return run(prefix + ["true"], capture_output=True, timeout=10).returncode == 0
         except (OSError, subprocess.SubprocessError, cw_store.CWError):
             return False
+
+
+_HOSTED_ETC = ("resolv.conf", "hosts", "passwd", "group", "nsswitch.conf", "ssl", "ca-certificates", "pki",
+               "ld.so.cache", "localtime", "alternatives")
+_HOSTED_ENV_KEEP = ("LANG", "LC_ALL", "LC_CTYPE", "TERM", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
+                    "https_proxy", "http_proxy", "no_proxy", "all_proxy", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+
+
+def _under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _hosted_exe_binds(name):
+    """(binds, dir) that make an executable resolvable inside the allowlist root; /usr is already bound."""
+    exe = shutil.which(name)
+    if not exe:
+        return [], None
+    real = os.path.realpath(exe)
+    binds = []
+    if not _under(real, "/usr") and not _under(exe, "/usr"):
+        if real == exe:
+            binds += ["--ro-bind", exe, exe]
+        else:
+            binds += ["--symlink", real, exe, "--ro-bind", os.path.dirname(real), os.path.dirname(real)]
+    return binds, os.path.dirname(exe)
+
+
+def hosted_confine_prefix(d, ud, qid=None, *, config_dir=None):
+    """bwrap argv for a hosted reviewer's thread worker. Unlike confine_prefix this starts from an empty
+    root and adds what the worker needs, so the store, PATs, OAuth secret, other walkthroughs, other
+    users' files and $HOME do not exist inside; the environment is an allowlist too, so no GitHub token
+    reaches it. Only the network is shared (the model API). The host's Claude credentials are bound into
+    the user's own config dir, the one place it can write."""
+    d, ud = Path(d), Path(ud)
+    cdir = ud / "claude"
+    cdir.mkdir(parents=True, exist_ok=True)
+    host_cdir = claude_dir(Path.home(), config_dir)
+    prefix = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+              "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    for p in ("/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin"):
+        if os.path.islink(p):
+            prefix += ["--symlink", os.readlink(p), p]
+        elif os.path.exists(p):
+            prefix += ["--ro-bind", p, p]
+    for name in _HOSTED_ETC:
+        prefix += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
+    path_dirs = []
+    for exe in ("claude", "node"):
+        binds, exe_dir = _hosted_exe_binds(exe)
+        prefix += binds
+        path_dirs += [exe_dir] if exe_dir else []
+    code = {os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, Path(__file__).parent)}
+    for p in sorted(code):
+        if not _under(p, "/usr"):
+            prefix += ["--ro-bind", p, p]
+    for rel in ("head", "ctx", "raw.diff"):
+        prefix += ["--ro-bind-try", str(d / rel), str(d / rel)]
+    for rel in ("state.json", "page-notes.json"):
+        prefix += ["--ro-bind-try", str(ud / rel), str(ud / rel)]
+    if qid:
+        anchor, outcomes = d / "turns" / f"{qid}.anchor.json", d / "turns" / f"{qid}.outcomes.jsonl"
+        outcomes.touch()
+        prefix += ["--ro-bind-try", str(anchor), str(anchor), "--bind", str(outcomes), str(outcomes)]
+    prefix += ["--bind", str(cdir), str(cdir),
+               "--ro-bind-try", str(host_cdir / ".credentials.json"), str(cdir / ".credentials.json")]
+    prefix += ["--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "CLAUDE_CONFIG_DIR", str(cdir),
+               "--setenv", "PATH", ":".join(path_dirs + ["/usr/local/bin", "/usr/bin", "/bin"])]
+    for key in _HOSTED_ENV_KEEP:
+        if os.environ.get(key):
+            prefix += ["--setenv", key, os.environ[key]]
+    return prefix + ["--chdir", str(d / "head"), "--"]
+
+
+_hosted_confined = {"ok": False, "failed_at": None}
+
+
+def _probe_hosted_confinement(run):
+    cache = Path.home() / ".cache"
+    with tempfile.TemporaryDirectory(dir=cache if cache.is_dir() else None) as t:
+        t = Path(t)
+        for p in (t / "head", t / "ctx", t / "users" / "0"):
+            p.mkdir(parents=True)
+        try:
+            prefix = hosted_confine_prefix(t, t / "users" / "0")
+            return run(prefix + ["true"], capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def hosted_confinement_available(run=subprocess.run, clock=time.monotonic):
+    return _cached_probe(_hosted_confined, _probe_hosted_confinement, run, clock)
 
 
 def git_common_dir(worktree):
@@ -779,7 +877,8 @@ def coerce_structured(structured, schema):
     return out
 
 
-def _run_claude_tools(profile, messages, tools, handlers, *, max_rounds, timeout, on_usage, cwd):
+def _run_claude_tools(profile, messages, tools, handlers, *, max_rounds, timeout, on_usage, cwd,
+                      confine=None):
     # ponytail: max_tokens/nudge are HTTP-path knobs; each claude process runs its own tool
     # loop and timeout_s is the only budget here.
     submit = [t for t in tools if t["function"]["name"] not in CLAUDE_TOOLS]
@@ -804,7 +903,7 @@ def _run_claude_tools(profile, messages, tools, handlers, *, max_rounds, timeout
         prompt = _render_claude_prompt(messages[1:])
         try:
             out, usage = claude_call(
-                profile, system, prompt, cwd=cwd, tools=tools_arg, schema=schema, timeout=timeout,
+                profile, system, prompt, cwd=cwd, tools=tools_arg, schema=schema, timeout=timeout, confine=confine,
             )
         except LLMError as e:
             if on_usage and getattr(e, "usage", None):
@@ -835,11 +934,11 @@ def _run_claude_tools(profile, messages, tools, handlers, *, max_rounds, timeout
 
 
 def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=200000,
-              timeout=300, on_usage=None, nudge="Reply only by calling one of the tools.", cwd=None):
+              timeout=300, on_usage=None, nudge="Reply only by calling one of the tools.", cwd=None, confine=None):
     if profile.get("kind") == "claude-code":
         return _run_claude_tools(
             profile, messages, tools, handlers, max_rounds=max_rounds, timeout=timeout,
-            on_usage=on_usage, cwd=cwd,
+            on_usage=on_usage, cwd=cwd, confine=confine,
         )
     total_tokens = 0
     for _round in range(max_rounds):

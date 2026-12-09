@@ -143,8 +143,9 @@ def _allowed(method, path):
         return bool(cw_server._NOTES_RE.match(path))
     if method == "POST":
         return path == "/api/ci/build" or any(
-            rx.match(path) for rx in (cw_server._POST_PREVIEW_RE, cw_server._POST_RE, cw_server._PUBLISH_ONE_RE))
-    return method == "GET" and (
+            rx.match(path) for rx in (cw_server._POST_PREVIEW_RE, cw_server._POST_RE, cw_server._PUBLISH_ONE_RE,
+                                      cw_server._HOSTED_THREADS["POST"]))
+    return method == "GET" and (cw_server._QA_RE.match(path) or
         path in {"/health", "/auth/login", "/auth/callback", "/walkthrough", "/walkthrough/", "/api/walkthroughs",
                  *cw_server._PWA_ASSETS} or cw_server._PAGE_RE.match(path) or cw_server._EVENTS_RE.match(path)
         or cw_server._CI_STATUS_RE.match(path))

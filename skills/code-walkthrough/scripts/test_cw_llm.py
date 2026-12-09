@@ -790,3 +790,52 @@ def test_claude_stream_env_overlays_claude_env(tmp_path):
     cw_llm.claude_stream(argv, "", cwd=tmp_path, timeout=10, on_line=lambda o: None, env={"CW_X": "1"})
     seen = json.loads(out.read_text())
     assert seen["CW_X"] == "1" and "PATH" in seen
+
+
+def test_hosted_worker_cannot_read_anything_but_its_allowlist(tmp_path, monkeypatch):
+    cw_testlib.require_posix()
+    if not cw_llm._probe_hosted_confinement(subprocess.run):
+        pytest.skip("bwrap unavailable or user namespaces disabled")
+    home, store = tmp_path / "home", tmp_path / "store"
+    d, other = store / "walkthroughs" / "k" / "w1", store / "walkthroughs" / "k" / "w2"
+    secrets = {
+        "pat": store / "pat" / "owner.pat", "oauth": store / "oauth-secret", "session": store / "server.json",
+        "transcript": home / ".claude" / "projects" / "p" / "s.jsonl", "home": home / "notes.txt",
+        "other walkthrough": other / "qa.jsonl", "other clone": other / "head" / "src.py",
+        "other user": d / "users" / "2" / "state.json", "other user's turn": d / "turns" / "q-bbbbbbbb.outcomes.jsonl",
+    }
+    for path in secrets.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("secret")
+    (home / ".claude" / ".credentials.json").write_text("cred")
+    for rel in ("head", "ctx", "users/1"):
+        (d / rel).mkdir(parents=True, exist_ok=True)
+    (d / "head" / "a.py").write_text("code")
+    (d / "ctx" / "analysis.json").write_text("{}")
+    (d / "turns" / "q-aaaaaaaa.anchor.json").write_text("{}")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret")
+    prefix = cw_llm.hosted_confine_prefix(d, d / "users" / "1", "q-aaaaaaaa")
+
+    def run(script):
+        return subprocess.run(prefix + ["sh", "-c", script], capture_output=True, text=True, timeout=20)
+
+    for name, path in secrets.items():
+        assert run(f"cat {path}").returncode != 0, name
+    assert run(f"cat {home}/.claude/.credentials.json").returncode != 0
+    mine = d / "users" / "1" / "claude"
+    ok = run(f"cat {d}/head/a.py {d}/ctx/analysis.json {mine}/.credentials.json && echo hi > {mine}/f "
+             f"&& echo hi >> {d}/turns/q-aaaaaaaa.outcomes.jsonl && echo \"[${{GH_TOKEN-unset}}]\" && ls {d}/turns")
+    assert ok.returncode == 0, ok.stderr
+    assert "codecred" in ok.stdout.replace("{}", "") and "[unset]" in ok.stdout
+    assert "q-bbbbbbbb" not in ok.stdout
+    assert (mine / "f").read_text() == "hi\n"
+    assert run(f"echo x > {d}/head/a.py").returncode != 0
+    assert run(f"echo x > {mine}/.credentials.json").returncode != 0
+    assert (home / ".claude" / ".credentials.json").read_text() == "cred"
+    assert run("cat /proc/1/comm").stdout != Path("/proc/1/comm").read_text()
+    assert int(run("ls /proc | grep -c '^[0-9]'").stdout) < 10
+    for gone in ("/run", "/root", "/home/*/.ssh"):
+        assert run(f"ls {gone}").returncode != 0, gone
+    (d / "head" / "pat").symlink_to(secrets["pat"])
+    assert run(f"cat {d}/head/pat").returncode != 0

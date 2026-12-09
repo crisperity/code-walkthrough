@@ -1598,7 +1598,7 @@ def _submit_resolution_handler(d, n, thread_id, window_shas, diffs, seed, state_
     return handler
 
 
-def _thread_worker(d, n, seed, diffs, config, on_event=None):
+def _thread_worker(d, n, seed, diffs, config, on_event=None, confine=None):
     """One resolved-thread conversation (2g step 4): role analysis, no escalate. Writes
     resolutions/thread-N.json and the regen cache copy on a passing answer. `diffs` is the
     full commit-sha -> diff map fanout_threads.py index wrote, independent of whatever subset
@@ -1608,6 +1608,10 @@ def _thread_worker(d, n, seed, diffs, config, on_event=None):
     profile = cw_store.role_profile(config, "analysis", agent=_agent_of(d))
     if profile is None:
         _emit_step(d, on_event, name, "failed", error="no profile for role analysis")
+        return None
+
+    if confine and profile.get("kind") != "claude-code":
+        _emit_step(d, on_event, name, "failed", error="hosted threads need a claude-code profile")
         return None
 
     thread_id = seed["thread_id"]
@@ -1631,6 +1635,7 @@ def _thread_worker(d, n, seed, diffs, config, on_event=None):
             profile, messages, tools, local_handlers, max_rounds=10,
             max_tokens=config["max_conversation_tokens"], timeout=config["timeout_s"],
             on_usage=_make_on_usage(d, "analysis", on_event, config), cwd=d / "head",
+            confine=confine,
         )
     except cw_llm.LLMError as e:
         error = str(e)
@@ -1725,7 +1730,7 @@ def applied_resolution(d, thread_id):
     return ((cw_store.read_json(d / "state.json", default=None) or {}).get("resolutions") or {}).get(thread_id)
 
 
-def resolve_one_thread(d, meta, config, thread_id, on_event=None):
+def resolve_one_thread(d, meta, config, thread_id, on_event=None, confine=None):
     """2g for one resolved thread, on demand: a cached or already-applied answer is returned
     without a model call, otherwise one worker runs. The gated resolution is applied to
     state.json. Returns the resolution object; raises CWError when there is none."""
@@ -1748,7 +1753,7 @@ def resolve_one_thread(d, meta, config, thread_id, on_event=None):
         seed, _ = fanout_threads.build_seed(thread, window, diffs, 400, entry)
         token = hashlib.sha1(thread_id.encode()).hexdigest()[:8]
         try:
-            result = _thread_worker(d, token, seed, diffs, config, on_event)
+            result = _thread_worker(d, token, seed, diffs, config, on_event, confine)
             step = (cw_store.read_meta(d) or {}).get("steps", {}).get(f"thread-{token}") or {}
         finally:
             cw_store.update_meta(d, lambda m: m.get("steps", {}).pop(f"thread-{token}", None))

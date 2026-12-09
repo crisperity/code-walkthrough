@@ -535,7 +535,7 @@ def _check_draft_comments(anchor_doc, args, already):
         ranges = notes.postable_ranges((Path(anchor_doc["dir"]) / "raw.diff").read_text(errors="replace"))
     except (KeyError, OSError):
         return "the diff is unavailable, so no comment can be drafted"
-    drafts = _local_draft_ids(anchor_doc["dir"])
+    drafts = _local_draft_ids(anchor_doc.get("user_dir") or anchor_doc["dir"])
     used = set()
     for i, item in enumerate(items):
         error = _draft_item_error(item, ranges, drafts)
@@ -738,7 +738,7 @@ def check_outcome(anchor_doc, name, args, already=()):
     return kind["check"](anchor_doc, args if isinstance(args, dict) else {}, already)
 
 
-def accept_outcome(d, qid, name, args):
+def accept_outcome(d, qid, name, args, user_dir=None):
     d = Path(d)
     anchor_doc = cw_store.read_json(d / "turns" / f"{qid}.anchor.json")
     if not isinstance(anchor_doc, dict):
@@ -754,7 +754,7 @@ def accept_outcome(d, qid, name, args):
                 pass
     except OSError:
         pass
-    error = check_outcome({**anchor_doc, "dir": str(d)}, name, args, already)
+    error = check_outcome({**anchor_doc, "dir": str(d), "user_dir": user_dir}, name, args, already)
     if error:
         return False, error
     kind = OUTCOME_KINDS[name]
@@ -782,8 +782,10 @@ def outcome_tools(mode="review"):
     raise ValueError(f"unknown outcome mode {mode}")
 
 
-def outcome_mcp_config(d, qid, mode="review"):
+def outcome_mcp_config(d, qid, mode="review", user_dir=None):
     args = [str(Path(__file__).resolve()), "outcomes", "--dir", str(d), "--qid", qid]
+    if user_dir:
+        args += ["--user-dir", str(user_dir)]
     if mode != "review":
         args += ["--mode", mode]
     return {"mcpServers": {"cw": {"type": "stdio", "command": sys.executable, "args": args}}}
@@ -955,7 +957,7 @@ def _log_file(message):
         _log(message)
 
 
-def _outcomes_dispatch(d, qid, req, tools=None, call=None):
+def _outcomes_dispatch(d, qid, req, tools=None, call=None, user_dir=None):
     req_id = req.get("id")
     if req_id is None:
         return None
@@ -971,7 +973,7 @@ def _outcomes_dispatch(d, qid, req, tools=None, call=None):
         if params.get("name") not in {t["name"] for t in tools or OUTCOME_TOOLS}:
             return {"jsonrpc": "2.0", "id": req_id, "result": {
                 "content": [{"type": "text", "text": f"unknown tool {params.get('name')}"}], "isError": True}}
-        ok, text = (call or (lambda name, args: accept_outcome(d, qid, name, args)))(
+        ok, text = (call or (lambda name, args: accept_outcome(d, qid, name, args, user_dir)))(
             params.get("name"), params.get("arguments") or {})
         result = {"content": [{"type": "text", "text": text}], "isError": not ok}
     else:
@@ -991,7 +993,7 @@ def _answer_failure(req):
     return {"jsonrpc": "2.0", "id": req_id, **resp}
 
 
-def cmd_outcomes(d, qid, tools=None, call=None):
+def cmd_outcomes(d, qid, tools=None, call=None, user_dir=None):
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -1001,7 +1003,7 @@ def cmd_outcomes(d, qid, tools=None, call=None):
             req = json.loads(line)
             if not isinstance(req, dict):
                 raise ValueError("not an object")
-            resp = _outcomes_dispatch(d, qid, req, tools, call)
+            resp = _outcomes_dispatch(d, qid, req, tools, call, user_dir)
         except Exception as e:
             _log_file(f"{type(e).__name__}: {e}")
             resp = _answer_failure(req)
@@ -1227,6 +1229,7 @@ def main(argv=None):
     outcomes_parser = sub.add_parser("outcomes")
     outcomes_parser.add_argument("--dir", required=True)
     outcomes_parser.add_argument("--qid", required=True)
+    outcomes_parser.add_argument("--user-dir")
     outcomes_parser.add_argument("--mode", choices=["review", "full"], default="review")
     runner_parser = sub.add_parser("runner")
     runner_parser.add_argument("--dir", required=True)
@@ -1242,7 +1245,7 @@ def main(argv=None):
     if args.cmd in (None, "mcp"):
         return cmd_mcp()
     if args.cmd == "outcomes":
-        return cmd_outcomes(args.dir, args.qid, outcome_tools(args.mode))
+        return cmd_outcomes(args.dir, args.qid, outcome_tools(args.mode), user_dir=args.user_dir)
     if args.cmd == "runner":
         return cmd_runner(args.dir, args.qid, args.worktree, args.timeout)
     if args.cmd == "setup":

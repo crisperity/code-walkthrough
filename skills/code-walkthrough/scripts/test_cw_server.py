@@ -1658,3 +1658,21 @@ def test_a_page_older_than_the_template_is_re_rendered_once_and_a_failed_render_
         assert meta["status"] == "done" and meta["rev"] == 2 and len(calls) == 2
         assert page.stat().st_mtime > old  # touched, so the next load does not retry
         assert cw_server._refresh_stale_page(None, "k", "w", d, meta, page) is meta and len(calls) == 2
+
+
+def test_resolve_thread_confines_the_worker_only_for_a_hosted_owner(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cw_server.cw_llm, "valid_agent", lambda agent: {"config_dir": "/cfg", "model": "sonnet"})
+    monkeypatch.setattr(cw_server.cw_llm, "hosted_confine_prefix",
+                        lambda d, ud, qid=None, *, config_dir=None: ["bwrap", str(ud), config_dir])
+    monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread",
+                        lambda d, meta, config, tid, on_event=None, confine=None: seen.append(confine) or {"outcome": "none"})
+    with cw_testlib.temp_home() as home:
+        d = _resolve_thread_setup(home)
+        with running_daemon() as daemon:
+            for owner in (None, 7):
+                daemon.start_resolve_thread(KEY, WID, d, f"T{owner}", lambda m: ({"rev": 9}, None), owner=owner)
+                deadline = time.monotonic() + 5
+                while len(seen) < (1 if owner is None else 2) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+    assert seen == [None, ["bwrap", str(d / "users" / "7"), "/cfg"]]

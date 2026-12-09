@@ -21,6 +21,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent))
 import cw_llm  # noqa: E402
@@ -306,9 +307,12 @@ class OutcomeError(cw_store.CWError):
         self.kind = kind
 
 
-def _state_notes(d):
-    st = cw_store.read_json(Path(d) / "state.json") or {}
-    return [n for n in st.get("notes", []) if isinstance(n, dict)]
+def _state_notes(d, owner=None):
+    if owner is not None:
+        notes_ = cw_store.user_notes(d, SimpleNamespace(user_id=owner))
+    else:
+        notes_ = (cw_store.read_json(Path(d) / "state.json") or {}).get("notes", [])
+    return [n for n in notes_ if isinstance(n, dict)]
 
 
 def is_root_thread(n):
@@ -766,10 +770,10 @@ THREAD_TEXT_CAP = 8000
 THREAD_COMMENT_CAP = 2000
 
 
-def _thread_text(d, anchor):
+def _thread_text(d, anchor, owner=None):
     if anchor.get("kind") != "thread":
         return ""
-    state_notes = _state_notes(d)
+    state_notes = _state_notes(d, owner)
     root = next((n for n in state_notes if n["id"] == anchor["note_id"]), None)
     if root is None:
         return ""
@@ -897,7 +901,7 @@ def _references_body(d, refs, many):
     return body, hunks
 
 
-def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=None):
+def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=None, owner=None):
     d = Path(d)
     anchors = anchors or [anchor]
     anchor = anchors[0]
@@ -937,7 +941,7 @@ def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=Non
     overview_verdict = _overview_verdict(d)
     if overview_verdict:
         parts.append(overview_verdict)
-    thread_text = _thread_text(d, anchor)
+    thread_text = _thread_text(d, anchor, owner)
     if thread_text:
         parts.append(thread_text)
     candidates = _candidates_text(d, anchors)
@@ -1118,7 +1122,11 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
     system = _system_prompt(ctx)
     if full:
         system += "\n\n" + (SKILL_DIR / "prompts" / "agent.md").read_text()
-    mcp_config = cw_mcp.outcome_mcp_config(d, qid, mode)
+    owner = record.get("owner")
+    ud = cw_store.user_dir(d, SimpleNamespace(user_id=owner)) if owner is not None else None
+    if ud and (full or not cw_llm.hosted_confinement_available()):
+        raise cw_store.CWError("threads need bwrap on this host")
+    mcp_config = cw_mcp.outcome_mcp_config(d, qid, mode, user_dir=ud)
     agent = cw_llm.valid_agent((cw_store.read_meta(d) or {}).get("claude"))
     cdir = agent and agent["config_dir"]
     prior = _thread_session(d, thread_id, mode)
@@ -1127,7 +1135,7 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
         raise cw_store.CWError("Full access needs bubblewrap with overlayfs, which this machine lacks",
                                "install bubblewrap (Linux only); Review mode still works")
     cwd = Path(prepare()) if full else d / "head"
-    gh_token = cw_run.agent_gh_token(cw_store.read_meta(d))
+    gh_token = None if ud else cw_run.agent_gh_token(cw_store.read_meta(d))
     env = {**(cw_llm.no_push_env() if full else {}), **({"CLAUDE_CONFIG_DIR": cdir} if cdir else {}),
            **({"GH_TOKEN": gh_token} if gh_token else {})} or None
 
@@ -1147,7 +1155,9 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
         else:
             argv = cw_llm.thread_argv(
                 profile, system, mcp_config=mcp_config, add_dir=ctx, session_id=session_id, resume=resume)
-        prompt = build_prompt(d, anchor, question, thread_id, resumed=bool(resume), anchors=anchors)
+            if ud:
+                argv = cw_llm.hosted_confine_prefix(d, ud, qid, config_dir=cdir) + argv
+        prompt = build_prompt(d, anchor, question, thread_id, resumed=bool(resume), anchors=anchors, owner=owner)
         return _stream_once(
             argv, prompt, cwd=cwd, timeout=config["timeout_s"], qid=qid,
             thread_id=thread_id, on_event=on_event, live=live,
@@ -1282,6 +1292,8 @@ def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, s
                 _claude_turn(d, record, profile, config, anchor, question, on_event, live, on_usage,
                              anchors=anchors, prepare=prepare)
             else:
+                if owner is not None:
+                    raise cw_store.CWError("hosted threads need a claude-code profile")
                 write_turn_anchor(d, qid, record["thread_id"], anchor, question, source, anchors=anchors)
                 prompt = build_prompt(d, anchor, question, record["thread_id"], anchors=anchors)
                 messages = [

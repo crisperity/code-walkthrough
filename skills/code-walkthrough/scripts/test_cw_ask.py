@@ -1477,3 +1477,42 @@ def test_full_turn_refused_without_bwrap(monkeypatch, tmp_path):
     assert record["status"] == "error"
     assert record["error"] == "Full access needs bubblewrap with overlayfs, which this machine lacks"
     assert record["remedy"] == "install bubblewrap (Linux only); Review mode still works"
+
+
+def _hosted_thread_argv(monkeypatch, owner, available=True):
+    import cw_llm
+
+    seen = []
+    monkeypatch.setattr(cw_llm, "hosted_confinement_available", lambda *a, **k: available)
+    monkeypatch.setattr(cw_ask, "_stream_once", lambda argv, *a, **k: seen.append(argv) or 1 / 0)
+    with cw_testlib.temp_home() as home:
+        d = _claude_done(home)
+        record = cw_ask.answer(d, "q1", cw_ask.validate_anchor(dict(ANCHOR_SECTION)), "why?", owner=owner)
+    return d, record, seen
+
+
+def test_hosted_thread_turn_runs_behind_the_hosted_prefix(monkeypatch):
+    d, _record, [argv] = _hosted_thread_argv(monkeypatch, 42)
+    ud = d / "users" / "42"
+    assert argv[0] == "bwrap" and "--clearenv" in argv
+    assert argv[argv.index("CLAUDE_CONFIG_DIR") + 1] == str(ud / "claude")
+    assert argv[argv.index("--") + 1] == "claude"
+    assert "--user-dir" in "".join(argv) and str(ud) in "".join(argv)
+
+
+def test_local_thread_turn_argv_is_not_wrapped(monkeypatch):
+    _d, _record, [argv] = _hosted_thread_argv(monkeypatch, None)
+    assert argv[0] == "claude" and "--user-dir" not in "".join(argv)
+
+
+def test_hosted_thread_turn_refused_without_bwrap(monkeypatch):
+    _d, record, seen = _hosted_thread_argv(monkeypatch, 42, available=False)
+    assert not seen and record["status"] == "error" and record["error"] == "threads need bwrap on this host"
+
+
+def test_hosted_thread_turn_refused_on_a_non_claude_profile():
+    with cw_testlib.temp_home() as home:
+        d = _done(home)
+        cw_testlib.write_config(home, {"k": {"kind": "openai", "model": "m", "base_url": "http://127.0.0.1:1"}}, {"ask": "k"})
+        record = cw_ask.answer(d, "q1", cw_ask.validate_anchor(dict(ANCHOR_SECTION)), "why?", owner=42)
+    assert record["status"] == "error" and record["error"] == "hosted threads need a claude-code profile"

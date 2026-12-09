@@ -2,7 +2,6 @@
 per-user SSE, and the daily thread budget. Real daemon; the GitHub seam `cw_auth._github` is faked."""
 
 import json
-import re
 import socket
 import sys
 import threading
@@ -17,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import cw_agent  # noqa: E402
 import cw_ask  # noqa: E402
 import cw_auth  # noqa: E402
+import cw_llm  # noqa: E402
 import cw_server  # noqa: E402
 import cw_store  # noqa: E402
 import cw_testlib  # noqa: E402
@@ -55,13 +55,18 @@ def repos(hosted, monkeypatch):
 
 
 @pytest.fixture
-def threads_open(monkeypatch):
-    """Thread routes stay closed in hosted mode until step 6; open them here to prove owner checks."""
-    paths = [cw_server._COMMENT_RE, cw_server._RESOLVE_RE, cw_server._CANCEL_RE, cw_server._OUTCOME_RE]
-    monkeypatch.setitem(cw_server._HOSTED, "POST",
-                        re.compile(cw_server._HOSTED["POST"].pattern + "|" + "|".join(rx.pattern for rx in paths)))
-    monkeypatch.setitem(cw_server._HOSTED, "GET",
-                        re.compile(cw_server._HOSTED["GET"].pattern + "|" + cw_server._QA_RE.pattern))
+def threads_open(monkeypatch, tmp_path, hosted):
+    _d, daemon, _gh = hosted
+    monkeypatch.setattr(cw_llm, "hosted_confinement_available", lambda *a, **k: True)
+    monkeypatch.setattr(cw_llm, "hosted_confine_prefix", lambda *a, **k: [])
+    monkeypatch.setattr(cw_server.cw_store, "role_profile", lambda *a, **k: {"kind": "claude-code", "model": "sonnet"})
+    with cw_testlib.fake_claude(tmp_path / "c", {"sonnet": [cw_testlib.claude_stream_entry(["because"])]}):
+        yield
+        deadline = time.monotonic() + 10
+        while daemon._turns and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if daemon._turns:
+            raise AssertionError("thread turns still running")
 
 
 def _comment(who, thread_id=None, text="why?"):
@@ -100,6 +105,23 @@ def test_no_repo_access_is_404_everywhere_and_the_answer_is_cached_five_minutes(
     monkeypatch.setattr(cw_auth.time, "time", lambda: real() + offset[0])
     repos.perms["bob"] = {}
     assert bob.page_resp().status == 200, "the denial is not remembered past the TTL"
+
+
+def test_threads_are_refused_without_bwrap(hosted, repos, monkeypatch):
+    d, daemon, _gh = hosted
+    monkeypatch.setattr(cw_llm, "hosted_confinement_available", lambda *a, **k: False)
+    alice = Reviewer(daemon, "alice", d)
+    assert _comment(alice) == (503, {"error": "threads need bwrap on this host"})
+    assert alice.api("POST", "resolve-thread", {"thread_id": "t"})[0] == 503
+    assert not cw_ask.read_qa(d)
+
+
+def test_threads_are_refused_without_a_claude_code_profile(hosted, repos, threads_open, monkeypatch):
+    d, daemon, _gh = hosted
+    monkeypatch.setattr(cw_server.cw_store, "role_profile", lambda *a, **k: {"kind": "openai", "model": "m"})
+    alice = Reviewer(daemon, "alice", d)
+    assert _comment(alice) == (503, {"error": "hosted threads need a claude-code profile"})
+    assert not cw_ask.read_qa(d)
 
 
 def test_only_push_or_triage_can_start_threads(hosted, repos, threads_open):
