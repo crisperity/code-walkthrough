@@ -261,6 +261,62 @@ def dir_lock(d):
         return _DIR_LOCKS.setdefault(key, threading.Lock())
 
 
+def user_dir(d, session):
+    """Where one reviewer's own notes live: d itself on localhost (no session), d/users/<GitHub id> hosted."""
+    return Path(d) if session is None else Path(d) / "users" / str(session.user_id)
+
+
+def _is_user_note(n):
+    return n.get("origin") == "local" and n.get("state") in ("draft", "in_review")
+
+
+def user_notes(d, session):
+    """Shared posted and GitHub notes plus this reviewer's own in_review notes and drafts."""
+    shared = (read_json(Path(d) / "state.json", default=None) or {}).get("notes", [])
+    if session is None:
+        return shared
+    ids = {n.get("id") for n in shared}
+    mine = (read_json(user_dir(d, session) / "state.json", default=None) or {}).get("notes", [])
+    return shared + [n for n in mine if n.get("id") not in ids]
+
+
+def merge_user_state(d, session):
+    """Hosted: writes users/<id>/state.json as the shared meta and notes plus the user's own, the
+    shape notes.py works on unchanged. Under dir_lock. -> its path."""
+    split_user_state(d, session, recover=True)
+    ud = user_dir(d, session)
+    ud.mkdir(parents=True, exist_ok=True)
+    shared = read_json(Path(d) / "state.json", default=None) or {}
+    ids = {n.get("id") for n in shared.get("notes", [])}
+    mine = (read_json(ud / "state.json", default=None) or {}).get("notes", [])
+    write_json(ud / "state.json", {"meta": shared.get("meta") or {},
+                                   "notes": shared.get("notes", [])
+                                   + [n for n in mine if _is_user_note(n) and n.get("id") not in ids]})
+    return ud / "state.json"
+
+
+def split_user_state(d, session, recover=False):
+    """Undo merge_user_state, under dir_lock: notes that are no longer draft or in_review go to the
+    shared state.json (upserted by id; a posted note drops the shared GitHub copy with its gh_id),
+    the rest stay in the user's file. Safe to call twice. recover (a merged file left by a crash)
+    moves only local notes, so a stale copy never overwrites GitHub notes a sync has since updated."""
+    ud = user_dir(d, session)
+    merged = read_json(ud / "state.json", default=None)
+    if not isinstance(merged, dict) or "meta" not in merged:
+        return
+    notes = merged.get("notes", [])
+    shared = read_json(Path(d) / "state.json", default=None) or {}
+    gh_ids = {n.get("gh_id") for n in notes if n.get("origin") == "local" and n.get("gh_id") is not None
+              and not _is_user_note(n)}
+    dupe = lambda n: n.get("origin") == "github" and n.get("gh_id") in gh_ids  # noqa: E731
+    moved = {n.get("id"): n for n in notes if not _is_user_note(n) and not dupe(n)
+             and not (recover and n.get("origin") != "local")}
+    kept = [moved.pop(n.get("id"), n) for n in shared.get("notes", []) if not dupe(n)]
+    shared["notes"] = kept + list(moved.values())
+    write_json(Path(d) / "state.json", shared)
+    write_json(ud / "state.json", {"notes": [n for n in notes if _is_user_note(n)]})
+
+
 def usage_total(meta):
     prompt_tokens = 0
     completion_tokens = 0

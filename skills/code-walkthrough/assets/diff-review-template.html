@@ -2245,7 +2245,8 @@ if(window.CW_LIVE){
 
   // A bare target hashes only itself, so one daemon origin can share localStorage across two
   // repos compared with the same target; prefix the key with the repo key to keep them apart.
-  function lsKey(name,id){ return (window.CW_LIVE?window.CW_LIVE.key+'/':'')+name+':'+id; }
+  // Hosted, CW_LIVE.user (the GitHub id) keeps two reviewers on one browser profile apart.
+  function lsKey(name,id){ const L=window.CW_LIVE; return (L?L.key+'/'+(L.user!=null?L.user+'/':''):'')+name+':'+id; }
 
   function parseHeader(text){
     const m=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
@@ -2288,6 +2289,10 @@ if(window.CW_LIVE){
         }
       }catch(e){}
     }
+    if(window.CW_LIVE&&Array.isArray(window.CW_LIVE.in_review)){
+      const have=new Set(base.notes.map(n=>n.id));
+      base.notes=base.notes.concat(window.CW_LIVE.in_review.filter(n=>!have.has(n.id)));
+    }
     return base;
   }
   let state=loadState();
@@ -2319,17 +2324,18 @@ if(window.CW_LIVE){
     if(putNotesTimer) clearTimeout(putNotesTimer);
     putNotesTimer=setTimeout(()=>{ putNotesTimer=null; putNotesNow(false); },500);
   }
-  // Always sends, even with no timer pending: a pagehide landing right after the debounced
-  // send left must still get a guaranteed keepalive PUT.
   function flushPutNotes(){
     if(putNotesTimer){ clearTimeout(putNotesTimer); putNotesTimer=null; }
     return putNotesNow(true);
   }
   if(window.CW_LIVE){
-    window.addEventListener('pagehide',()=>flushPutNotes());
+    window.addEventListener('pagehide',()=>{ if(putNotesTimer) flushPutNotes(); });
     // Exposed on window: the end-of-body live script is a separate top-level IIFE, out of
     // this one's scope.
     window.__cwFlushPutNotes=flushPutNotes;
+    // Send only what is still debounced: an always-send would overwrite drafts the server just
+    // re-anchored with this page's stale copy.
+    window.__cwFlushPendingPut=()=>putNotesTimer ? flushPutNotes() : Promise.resolve();
   }
   window.__cwMdEl=mdEl;
 
@@ -7128,7 +7134,7 @@ armCtxHint();
 
     function doReload(){
       try{ sessionStorage.setItem(scrollKey(), String(window.scrollY)); }catch(e){}
-      const flushed=window.__cwFlushPutNotes ? window.__cwFlushPutNotes() : Promise.resolve();
+      const flushed=window.__cwFlushPendingPut ? window.__cwFlushPendingPut() : Promise.resolve();
       const timeout=new Promise(resolve=>setTimeout(resolve,1500));
       Promise.race([flushed,timeout]).then(()=>location.reload());
     }

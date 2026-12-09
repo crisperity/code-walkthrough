@@ -204,8 +204,8 @@ def _agent_payload(meta, d):
                        "repo": cw_agent.repo_name(meta, d)}}
 
 
-def _live_payload(key, wid, meta, d, token, url):
-    drafts_doc = cw_store.read_json(d / "page-notes.json", default=None)
+def _live_payload(key, wid, meta, d, token, url, session=None):
+    drafts_doc = cw_store.read_json(cw_store.user_dir(d, session) / "page-notes.json", default=None)
     drafts = drafts_doc.get("notes") if isinstance(drafts_doc, dict) else None
     sib = meta.get("sibling_of")
     sibling = None
@@ -216,7 +216,7 @@ def _live_payload(key, wid, meta, d, token, url):
             "task_id": sib.get("task_id"), "changed_files": sib.get("changed_files") or [],
             "prose_carried": bool(sib.get("prose_carried")),
         }
-    return {
+    live = {
         "v": 1, "key": key, "id": wid, "token": token,
         "api": f"/api/walkthrough/{key}/{wid}",
         "rev": meta.get("rev", 0), "page": meta.get("page"),
@@ -227,10 +227,16 @@ def _live_payload(key, wid, meta, d, token, url):
         "drafts": drafts, "sibling": sibling,
         "agent": _agent_payload(meta, d),
     }
+    if session is not None:
+        live["user"] = session.user_id
+        live["in_review"] = [n for n in cw_store.user_notes(d, session)
+                             if n.get("origin") == "local" and n.get("state") == "in_review"]
+    return live
 
 
 def _snapshot_payload(live):
-    return {k: v for k, v in live.items() if k not in ("v", "key", "id", "token", "api", "drafts")}
+    return {k: v for k, v in live.items()
+            if k not in ("v", "key", "id", "token", "api", "drafts", "user", "in_review")}
 
 
 def _first_unreported_remedy(meta):
@@ -682,7 +688,9 @@ _CI_STATUS_RE = re.compile(r"^/api/ci/build/([^/]+)/([^/]+)$")
 _HOSTED = {"GET": re.compile("|".join([
     r"/health", "|".join(re.escape(p) for p in _PWA_ASSETS), r"/auth/login", r"/auth/callback", r"/walkthrough/?",
     r"/api/walkthroughs", _PAGE_RE.pattern, _EVENTS_RE.pattern, _CI_STATUS_RE.pattern])),
-    "POST": re.compile(re.escape(_CI_BUILD))}
+    "PUT": re.compile(_NOTES_RE.pattern),
+    "POST": re.compile("|".join([re.escape(_CI_BUILD), _POST_PREVIEW_RE.pattern, _POST_RE.pattern,
+                                 _PUBLISH_ONE_RE.pattern]))}
 
 THREAD_TURN_CAP = 20
 TRIAGE_CAP = 30
@@ -754,6 +762,46 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _session(self):
         return self.server.cw_daemon.sessions.get(self._sid())
+
+    def _hosted_session(self):
+        return self._session() if self.server.cw_daemon.hosted else None
+
+    def _gh_write(self, meta, args):
+        """A notes.py GitHub write under this reviewer's own token (hosted), the local gh login otherwise."""
+        session = self._hosted_session()
+        return cw_run._notes(meta, args, token=session.token if session else None)
+
+    def _need_token(self):
+        """Hosted writes to GitHub need the reviewer's token: refuse before any notes.py process starts."""
+        session = self._hosted_session()
+        if self.server.cw_daemon.hosted and not (session and session.token):
+            self._send_json(401, {"error": "sign in again: no GitHub token for this session"})
+            return False
+        return True
+
+    @staticmethod
+    def _merge_user_state(d, session):
+        path = cw_store.merge_user_state(d, session)
+        st = cw_store.read_json(path)
+        login = (session.login or "").lower()
+        notes._dedupe_drafts([n for n in st["notes"] if n.get("origin") == "local"
+                              or (n.get("origin") == "github" and (n.get("author") or "").lower() == login)])
+        cw_store.write_json(path, st)
+        return path
+
+    @contextlib.contextmanager
+    def _user_state(self, d):
+        """-> the state.json notes.py works on. Hosted: the shared meta and notes plus this reviewer's
+        own, deduped against GitHub comments, folded back into shared/user files on exit."""
+        session = self._hosted_session()
+        if session is None:
+            yield d / "state.json"
+            return
+        path = self._merge_user_state(d, session)
+        try:
+            yield path
+        finally:
+            cw_store.split_user_state(d, session)
 
     def _expected_token(self):
         """The X-CW-Token this request must send, which the page embeds: the master token on localhost,
@@ -1019,7 +1067,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         daemon = self.server.cw_daemon
         meta = _refresh_stale_page(daemon, key, wid, d, meta, page_path)
-        live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url)
+        live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url, self._hosted_session())
         live["nav"] = cw_index.page_nav(cw_index.scan(threads=False), key, wid)
         blob = json.dumps(live, ensure_ascii=True).replace("<", "\\u003c")
         html = page_path.read_text()
@@ -1040,7 +1088,7 @@ class _Handler(BaseHTTPRequestHandler):
         q = daemon.hub.register(key, wid)
         try:
             meta = cw_store.read_meta(d) or {}
-            live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url)
+            live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url, self._hosted_session())
             snapshot = _snapshot_payload(live)
             snapshot["turns"] = daemon.inflight(key, wid)
 
@@ -1089,6 +1137,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(400, {"error": "bad json"})
             return
+        # ponytail: PUT waits behind a post or build holding dir_lock; per-user locks (taken before dir_lock) if that latency shows
         with cw_store.dir_lock(d):
             self._write_page_notes(d, payload)
 
@@ -1097,15 +1146,17 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(incoming, list):
             self._send_json(400, {"error": "notes must be a list"})
             return
-        st = cw_store.read_json(d / "state.json", default={})
-        posted_ids = {n.get("id") for n in (st or {}).get("notes", []) if n.get("state") in ("posted", "in_review")}
+        session = self._hosted_session()
+        posted_ids = {n.get("id") for n in cw_store.user_notes(d, session) if n.get("state") in ("posted", "in_review")}
         kept = [
             n for n in incoming
             if isinstance(n, dict) and isinstance(n.get("id"), str) and VALID_ID_RE.fullmatch(n["id"])
             and n.get("origin") == "local" and n.get("state") == "draft"
-            and n["id"] not in posted_ids
+            and n["id"] not in posted_ids and _anchor_ok(n)
         ]
-        cw_store.write_json(d / "page-notes.json", {"notes": kept})
+        ud = cw_store.user_dir(d, session)
+        ud.mkdir(parents=True, exist_ok=True)
+        cw_store.write_json(ud / "page-notes.json", {"notes": kept})
         self._send_json(200, {"ok": True, "count": len(kept)})
 
     def _route_qa(self, key, wid):
@@ -1587,25 +1638,25 @@ class _Handler(BaseHTTPRequestHandler):
         return st, None
 
     @staticmethod
-    def _fold_page_notes(d, st):
-        page_notes_path = d / "page-notes.json"
+    def _fold_page_notes(d, st, sp):
+        page_notes_path = sp.parent / "page-notes.json"
         if not page_notes_path.exists():
             return st
         result = cw_run._notes(cw_store.read_meta(d), [
-            "import", "--state", str(d / "state.json"), "--file", str(page_notes_path),
+            "import", "--state", str(sp), "--file", str(page_notes_path),
             "--replace-local-drafts",
         ])
         if result.returncode != 0:
             raise cw_store.CWError("notes.py import failed: " + result.stderr.strip()[-500:])
-        return cw_store.read_json(d / "state.json")
+        return cw_store.read_json(sp)
 
-    def _post_items(self, d, st, resolve_ids, ids=None):
+    def _post_items(self, d, st, resolve_ids, sp, ids=None):
         """Steps 3-4 shared by preview and post: fold page-notes.json into state.json first
         (an edit made just before clicking Post must count), then list exactly what
         notes.pending_publish_ids calls ready -- the same in-process predicate /post
         recomputes and compares against the nonce -- and which requested root ids still
         point at an unresolved thread."""
-        st = self._fold_page_notes(d, st)
+        st = self._fold_page_notes(d, st, sp)
         by_id = {n["id"]: n for n in st.get("notes", [])}
         notes_items = []
         for note_id in notes.pending_publish_ids(st):
@@ -1649,7 +1700,7 @@ class _Handler(BaseHTTPRequestHandler):
         if too_big:
             return
         d = self._resolve_dir(key, wid, json_errors=True)
-        if d is None:
+        if d is None or not self._need_token():
             return
         try:
             payload = json.loads(raw) if raw else {}
@@ -1679,23 +1730,27 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "resolve must be a list of strings"})
                 return
             st = self._post_sync(d, meta, st)
-            st, reset = self._reset_stuck(d, meta, st)
-            waiting = self._in_review_ids(st)
-            try:
-                st, notes_items, resolves_items = self._post_items(d, st, resolve_ids, ids)
-            except cw_store.CWError as e:
-                self._send_json(500, {"error": str(e)})
-                return
-            parent_err = self._post_reply_parent_error(st, ids)
-            if parent_err:
-                self._send_json(400, parent_err)
-                return
-            nonce = self._post_nonce(notes_items, resolves_items)
-            info = self._review_info(meta, d) or {}
-            by_id = {n["id"]: n for n in st.get("notes", [])}
-            in_review = [{"id": i, "path": by_id[i].get("path"), "line": by_id[i].get("line"),
-                          "body": by_id[i].get("body")} for i in waiting if i in by_id]
-            own_pr = cw_run.own_pr(meta)
+            with self._user_state(d) as sp:
+                st, reset = self._reset_stuck(d, meta, cw_store.read_json(sp), sp)
+                waiting = self._in_review_ids(st)
+                try:
+                    st, notes_items, resolves_items = self._post_items(d, st, resolve_ids, sp, ids)
+                except cw_store.CWError as e:
+                    self._send_json(500, {"error": str(e)})
+                    return
+                parent_err = self._post_reply_parent_error(st, ids)
+                if parent_err:
+                    self._send_json(400, parent_err)
+                    return
+                nonce = self._post_nonce(notes_items, resolves_items)
+                info = self._review_info(meta, sp) or {}
+                by_id = {n["id"]: n for n in st.get("notes", [])}
+                in_review = [{"id": i, "path": by_id[i].get("path"), "line": by_id[i].get("line"),
+                              "body": by_id[i].get("body")} for i in waiting if i in by_id]
+            session = self._hosted_session()
+            author = meta.get("pr_author")
+            own_pr = ((author.lower() == session.login.lower() if author else None)
+                      if session else cw_run.own_pr(meta))
         self._send_json(200, {
             "notes": notes_items, "resolves": resolves_items, "nonce": nonce,
             "review": {"pending": bool(info.get("review_id")), "comments": info.get("comments", 0)},
@@ -1740,187 +1795,47 @@ class _Handler(BaseHTTPRequestHandler):
                         "remedy": "a reply needs its parent comment: tick it too"}
         return None
 
-    def _reset_stuck(self, d, meta, st):
+    def _reset_stuck(self, d, meta, st, sp):
         """Notes in_review whose pending review no longer exists on GitHub (submitted or
         discarded in the web UI) go back to draft so they can be delivered again. Runs after
         sync, whose dedupe already turned the ones submitted elsewhere into posted. A failed
         review-info lookup resets nothing."""
         if not self._in_review_ids(st):
             return st, []
-        info = self._review_info(meta, d)
+        info = self._review_info(meta, sp)
         if info is None or info.get("review_id"):
             return st, []
         reset = notes.reset_in_review(st)
-        cw_store.write_json(d / "state.json", st)
+        cw_store.write_json(sp, st)
         return st, reset
 
     @staticmethod
     def _in_review_ids(st):
         return [n["id"] for n in st.get("notes", []) if n.get("state") == "in_review"]
 
-    def _post_sync(self, d, meta, st):
+    def _post_sync(self, d, meta, st, sp=None):
+        """The bot's PR sync into the shared state.json. `sp` is given inside _user_state: that
+        merged file is folded out first and rebuilt (and deduped) after, and is what comes back."""
         if meta.get("pr") and meta.get("gh_repo"):
+            session = self._hosted_session()
+            if session and sp:
+                cw_store.split_user_state(d, session)
             _runner().sync_pr(d, meta)
-            refreshed = cw_store.read_json(d / "state.json")
+            if session and sp:
+                sp = self._merge_user_state(d, session)
+            refreshed = cw_store.read_json(sp or d / "state.json")
             if isinstance(refreshed, dict):
                 return refreshed
         return st
 
-    def _review_info(self, meta, d):
-        result = cw_run._notes(meta, ["review-info", "--state", str(d / "state.json")])
+    def _review_info(self, meta, sp):
+        result = self._gh_write(meta, ["review-info", "--state", str(sp)])
         if result.returncode != 0:
             return None
         try:
             return json.loads(result.stdout)
         except ValueError:
             return None
-
-    def _route_post_preview(self, key, wid):
-        if not self._check_host() or not self._check_token_header() or not self._check_origin():
-            return
-        raw, too_big = self._read_body()
-        if too_big:
-            return
-        d = self._resolve_dir(key, wid, json_errors=True)
-        if d is None:
-            return
-        try:
-            payload = json.loads(raw) if raw else {}
-        except ValueError:
-            self._send_json(400, {"error": "bad json"})
-            return
-        if self._sibling_refusal(d):
-            return
-        if self.server.cw_daemon.is_running(d):
-            self._send_json(409, {"error": STILL_BUILDING_MSG})
-            return
-        with cw_store.dir_lock(d):
-            meta, err = self._post_check_meta(d)
-            if err:
-                self._send_json(409, err)
-                return
-            st, err = self._post_check_state(d)
-            if err:
-                self._send_json(409, err)
-                return
-            ids = self._post_ids(payload)
-            if ids is False:
-                self._send_json(400, {"error": "ids must be a list of strings"})
-                return
-            resolve_ids = self._post_resolve(payload)
-            if resolve_ids is False:
-                self._send_json(400, {"error": "resolve must be a list of strings"})
-                return
-            st = self._post_sync(d, meta, st)
-            st, reset = self._reset_stuck(d, meta, st)
-            waiting = self._in_review_ids(st)
-            try:
-                st, notes_items, resolves_items = self._post_items(d, st, resolve_ids, ids)
-            except cw_store.CWError as e:
-                self._send_json(500, {"error": str(e)})
-                return
-            parent_err = self._post_reply_parent_error(st, ids)
-            if parent_err:
-                self._send_json(400, parent_err)
-                return
-            nonce = self._post_nonce(notes_items, resolves_items)
-            info = self._review_info(meta, d) or {}
-            by_id = {n["id"]: n for n in st.get("notes", [])}
-            in_review = [{"id": i, "path": by_id[i].get("path"), "line": by_id[i].get("line"),
-                          "body": by_id[i].get("body")} for i in waiting if i in by_id]
-            own_pr = cw_run.own_pr(meta)
-        self._send_json(200, {
-            "notes": notes_items, "resolves": resolves_items, "nonce": nonce,
-            "review": {"pending": bool(info.get("review_id")), "comments": info.get("comments", 0)},
-            "in_review": in_review, "own_pr": own_pr, "reset": reset,
-        })
-
-    @staticmethod
-    def _post_ids(payload):
-        """None when the caller sent no `ids` (every ready draft), the id set when it did, False
-        when `ids` is malformed."""
-        ids = payload.get("ids")
-        if ids is None:
-            return None
-        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-            return False
-        return set(ids)
-
-    @staticmethod
-    def _post_resolve(payload):
-        """The `resolve` list, [] when absent, False when it is not a list of strings."""
-        resolve = payload.get("resolve")
-        if resolve is None:
-            return []
-        if not isinstance(resolve, list) or not all(isinstance(i, str) for i in resolve):
-            return False
-        return resolve
-
-    @staticmethod
-    def _post_reply_parent_error(st, ids):
-        """With `ids`, a selected reply draft whose parent is itself a local draft needs that
-        parent selected too: the reply can only be delivered into the parent's thread."""
-        if ids is None:
-            return None
-        by_id = {n["id"]: n for n in st.get("notes", [])}
-        for note_id in ids:
-            note = by_id.get(note_id)
-            parent = by_id.get((note or {}).get("reply_to") or "")
-            if (note and note.get("state") == "draft" and parent is not None
-                    and parent.get("origin") == "local" and parent.get("state") == "draft"
-                    and parent["id"] not in ids):
-                return {"error": f"{note_id} replies to the draft {parent['id']}, which is not selected",
-                        "remedy": "a reply needs its parent comment: tick it too"}
-        return None
-
-    def _reset_stuck(self, d, meta, st):
-        """Notes in_review whose pending review no longer exists on GitHub (submitted or
-        discarded in the web UI) go back to draft so they can be delivered again. Runs after
-        sync, whose dedupe already turned the ones submitted elsewhere into posted. A failed
-        review-info lookup resets nothing."""
-        if not self._in_review_ids(st):
-            return st, []
-        info = self._review_info(meta, d)
-        if info is None or info.get("review_id"):
-            return st, []
-        reset = notes.reset_in_review(st)
-        cw_store.write_json(d / "state.json", st)
-        return st, reset
-
-    @staticmethod
-    def _in_review_ids(st):
-        return [n["id"] for n in st.get("notes", []) if n.get("state") == "in_review"]
-
-    def _post_sync(self, d, meta, st):
-        if meta.get("pr") and meta.get("gh_repo"):
-            _runner().sync_pr(d, meta)
-            refreshed = cw_store.read_json(d / "state.json")
-            if isinstance(refreshed, dict):
-                return refreshed
-        return st
-
-    def _review_info(self, meta, d):
-        result = cw_run._notes(meta, ["review-info", "--state", str(d / "state.json")])
-        if result.returncode != 0:
-            return None
-        try:
-            return json.loads(result.stdout)
-        except ValueError:
-            return None
-
-    def _own_pr(self, meta):
-        """True/False when the PR author is / is not the gh viewer; None when either lookup fails."""
-        try:
-            viewer = cw_run._gh(meta, ["api", "user"])
-            author = cw_run._gh(meta, ["pr", "view", str(meta["pr"]), "--repo", meta["gh_repo"],
-                                        "--json", "author"])
-            if viewer.returncode != 0 or author.returncode != 0:
-                return None
-            login = json.loads(viewer.stdout).get("login")
-            pr_author = (json.loads(author.stdout).get("author") or {}).get("login")
-        except (cw_store.CWError, ValueError, AttributeError, OSError):
-            return None
-        return None if not login or not pr_author else login == pr_author
 
     def _route_post(self, key, wid):
         if not self._check_host() or not self._check_token_header() or not self._check_origin():
@@ -1929,7 +1844,7 @@ class _Handler(BaseHTTPRequestHandler):
         if too_big:
             return
         d = self._resolve_dir(key, wid, json_errors=True)
-        if d is None:
+        if d is None or not self._need_token():
             return
         try:
             payload = json.loads(raw) if raw else {}
@@ -1974,100 +1889,102 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if not submit_only:
                 st = self._post_sync(d, meta, st)
-            st, reset = self._reset_stuck(d, meta, st)
-            waiting = set(self._in_review_ids(st))
-            try:
-                st, notes_items, resolves_items = self._post_items(d, st, resolve_ids, ids)
-            except cw_store.CWError as e:
-                self._send_json(500, {"error": str(e)})
-                return
-            parent_err = self._post_reply_parent_error(st, ids)
-            if parent_err:
-                self._send_json(400, parent_err)
-                return
-            if submit_only:
-                notes_items = []
-            if (direct and event == "COMMENT" and not review_body.strip() and not notes_items
-                    and not waiting and not (self._review_info(meta, d) or {}).get("review_id")):
-                self._send_json(400, {"error": "a comment-only review needs a summary"})
-                return
-            if not notes_items and not waiting and not direct and (event != "COMMENT" or review_body.strip()):
-                if not (self._review_info(meta, d) or {}).get("review_id"):
-                    self._send_json(400, {
-                        "error": "nothing to submit: there are no comments in the review",
-                        "remedy": "approve or request changes on GitHub, or add a comment first"})
+            with self._user_state(d) as sp:
+                st, reset = self._reset_stuck(d, meta, cw_store.read_json(sp), sp)
+                waiting = set(self._in_review_ids(st))
+                try:
+                    st, notes_items, resolves_items = self._post_items(d, st, resolve_ids, sp, ids)
+                except cw_store.CWError as e:
+                    self._send_json(500, {"error": str(e)})
                     return
-            if not submit_only:
-                nonce = self._post_nonce(notes_items, resolves_items)
-                if nonce != payload.get("nonce"):
-                    self._send_json(409, {"error": "changed since preview", "remedy": "review the list again"})
+                parent_err = self._post_reply_parent_error(st, ids)
+                if parent_err:
+                    self._send_json(400, parent_err)
+                    return
+                if submit_only:
+                    notes_items = []
+                if (direct and event == "COMMENT" and not review_body.strip() and not notes_items
+                        and not waiting and not (self._review_info(meta, sp) or {}).get("review_id")):
+                    self._send_json(400, {"error": "a comment-only review needs a summary"})
+                    return
+                if not notes_items and not waiting and not direct and (event != "COMMENT" or review_body.strip()):
+                    if not (self._review_info(meta, sp) or {}).get("review_id"):
+                        self._send_json(400, {
+                            "error": "nothing to submit: there are no comments in the review",
+                            "remedy": "approve or request changes on GitHub, or add a comment first"})
+                        return
+                if not submit_only:
+                    nonce = self._post_nonce(notes_items, resolves_items)
+                    if nonce != payload.get("nonce"):
+                        self._send_json(409, {"error": "changed since preview", "remedy": "review the list again"})
+                        return
+
+                results = []
+                state_path = str(sp)
+
+                def record(entry):
+                    results.append(entry)
+                    daemon.hub.emit(key, wid, "posted", entry)
+
+                def err_of(result):
+                    return None if result.returncode == 0 else result.stderr.strip()[-500:]
+
+                for item in notes_items:
+                    result = self._gh_write(meta, ["deliver", "--state", state_path, "--id", item["id"],
+                                                   *self._diff_args(d, sp)])
+                    ok = result.returncode == 0
+                    record({"kind": "note", "id": item["id"], "ok": ok,
+                            "state": "in_review" if ok else None, "error": err_of(result)})
+
+                delivered_ids = {r["id"] for r in results if r["ok"]}
+                failed = [{"id": r["id"], "error": r["error"]} for r in results if not r["ok"]]
+                if not submit_only and delivered_ids:
+                    self._drop_from_page_notes(sp.parent, delivered_ids)
+
+                def partial(failures):
+                    total = len(self._in_review_ids(cw_store.read_json(sp) or {}))
+                    body = {"ok": False, "partial": True, "results": results,
+                            "delivered": len(delivered_ids), "failed": failures,
+                            "in_review": total, "reset": reset}
+                    meta2, render_error = self._render_page(d, meta, key, wid, sp)
+                    if render_error:
+                        body["render_error"] = render_error
+                    else:
+                        daemon.hub.emit(key, wid, "rebuilt",
+                                        {"rev": meta2["rev"], "page": "final", "fragments": []})
+                    self._send_json(200, body)
+
+                if failed:
+                    partial(failed)
                     return
 
-            results = []
-            state_path = str(d / "state.json")
-
-            def record(entry):
-                results.append(entry)
-                daemon.hub.emit(key, wid, "posted", entry)
-
-            def err_of(result):
-                return None if result.returncode == 0 else result.stderr.strip()[-500:]
-
-            for item in notes_items:
-                result = cw_run._notes(meta, ["deliver", "--state", state_path, "--id", item["id"]])
-                ok = result.returncode == 0
-                record({"kind": "note", "id": item["id"], "ok": ok,
-                        "state": "in_review" if ok else None, "error": err_of(result)})
-
-            delivered_ids = {r["id"] for r in results if r["ok"]}
-            failed = [{"id": r["id"], "error": r["error"]} for r in results if not r["ok"]]
-            if not submit_only and delivered_ids:
-                self._drop_from_page_notes(d, delivered_ids)
-
-            def partial(failures):
-                total = len(self._in_review_ids(cw_store.read_json(d / "state.json") or {}))
-                body = {"ok": False, "partial": True, "results": results,
-                        "delivered": len(delivered_ids), "failed": failures,
-                        "in_review": total, "reset": reset}
-                meta2, render_error = self._render_page(d, meta, key, wid)
-                if render_error:
-                    body["render_error"] = render_error
+                submitted = False
+                if not (submit_only or delivered_ids or direct) and waiting:
+                    has_review = bool((self._review_info(meta, sp) or {}).get("review_id"))
                 else:
-                    daemon.hub.emit(key, wid, "rebuilt",
-                                    {"rev": meta2["rev"], "page": "final", "fragments": []})
-                self._send_json(200, body)
+                    has_review = True
+                if (submit_only or delivered_ids or waiting or direct) and has_review:
+                    body_path = d / "review-body.txt"
+                    body_path.write_text(review_body)
+                    result = self._gh_write(meta, ["submit", "--state", state_path, "--event", event,
+                                                  "--body-file", str(body_path)] + (["--open"] if direct else []))
+                    record({"kind": "submit", "id": None, "ok": result.returncode == 0,
+                            "event": event, "error": err_of(result)})
+                    if result.returncode != 0:
+                        partial([{"id": "submit", "error": err_of(result)}])
+                        return
+                    submitted = True
 
-            if failed:
-                partial(failed)
-                return
+                for item in resolves_items:
+                    result = self._gh_write(meta, ["resolve", "--state", state_path,
+                                                  "--thread-id", item["thread_id"]])
+                    record({"kind": "resolve", "id": item["thread_id"], "ok": result.returncode == 0,
+                            "error": err_of(result)})
 
-            submitted = False
-            if not (submit_only or delivered_ids or direct) and waiting:
-                has_review = bool((self._review_info(meta, d) or {}).get("review_id"))
-            else:
-                has_review = True
-            if (submit_only or delivered_ids or waiting or direct) and has_review:
-                body_path = d / "review-body.txt"
-                body_path.write_text(review_body)
-                result = cw_run._notes(meta, ["submit", "--state", state_path, "--event", event,
-                                              "--body-file", str(body_path)] + (["--open"] if direct else []))
-                record({"kind": "submit", "id": None, "ok": result.returncode == 0,
-                        "event": event, "error": err_of(result)})
-                if result.returncode != 0:
-                    partial([{"id": "submit", "error": err_of(result)}])
+                meta2, render_error = self._render_page(d, meta, key, wid, sp)
+                if render_error:
+                    self._send_json(200, {"ok": False, "results": results, "render_error": render_error})
                     return
-                submitted = True
-
-            for item in resolves_items:
-                result = cw_run._notes(meta, ["resolve", "--state", state_path,
-                                              "--thread-id", item["thread_id"]])
-                record({"kind": "resolve", "id": item["thread_id"], "ok": result.returncode == 0,
-                        "error": err_of(result)})
-
-            meta2, render_error = self._render_page(d, meta, key, wid)
-            if render_error:
-                self._send_json(200, {"ok": False, "results": results, "render_error": render_error})
-                return
 
         daemon.hub.emit(key, wid, "rebuilt", {"rev": meta2["rev"], "page": "final", "fragments": []})
         self._send_json(200, {"ok": True, "results": results, "submitted": submitted, "reset": reset})
@@ -2079,7 +1996,7 @@ class _Handler(BaseHTTPRequestHandler):
         if too_big:
             return
         d = self._resolve_dir(key, wid, json_errors=True)
-        if d is None:
+        if d is None or not self._need_token():
             return
         try:
             payload = json.loads(raw) if raw else {}
@@ -2116,69 +2033,70 @@ class _Handler(BaseHTTPRequestHandler):
             if err:
                 self._send_json(409, err)
                 return
-            st = self._post_sync(d, meta, st)
-            st, _reset = self._reset_stuck(d, meta, st)
-            try:
-                st = self._fold_page_notes(d, st)
-            except cw_store.CWError as e:
-                self._send_json(500, {"error": str(e)})
-                return
-            by_id = {n["id"]: n for n in st.get("notes", [])}
-            target_id = note_id if note_id is not None else resolve_id
-            note = by_id.get(target_id)
-            if note is None:
-                self._send_json(404, {"error": "note not found"})
-                return
-            outcome = None
-            if oid is not None:
-                outcome = next((o for o in cw_ask.read_outcomes(d) if o["oid"] == oid), None)
-                if outcome is None:
-                    self._send_json(404, {"error": "outcome not found"})
+            self._post_sync(d, meta, st)
+            with self._user_state(d) as sp:
+                st, _reset = self._reset_stuck(d, meta, cw_store.read_json(sp), sp)
+                try:
+                    st = self._fold_page_notes(d, st, sp)
+                except cw_store.CWError as e:
+                    self._send_json(500, {"error": str(e)})
                     return
-                if note_id is not None:
-                    tied = (outcome["outcome"] == "github_draft" and outcome["state"] == "kept"
-                            and (outcome["payload"] or {}).get("note_id") == note_id)
+                by_id = {n["id"]: n for n in st.get("notes", [])}
+                target_id = note_id if note_id is not None else resolve_id
+                note = by_id.get(target_id)
+                if note is None:
+                    self._send_json(404, {"error": "note not found"})
+                    return
+                outcome = None
+                if oid is not None:
+                    outcome = next((o for o in cw_ask.read_outcomes(d) if o["oid"] == oid), None)
+                    if outcome is None:
+                        self._send_json(404, {"error": "outcome not found"})
+                        return
+                    if note_id is not None:
+                        tied = (outcome["outcome"] == "github_draft" and outcome["state"] == "kept"
+                                and (outcome["payload"] or {}).get("note_id") == note_id)
+                    else:
+                        tied = (outcome["outcome"] == "resolve" and outcome["state"] == "proposed"
+                                and (outcome["payload"] or {}).get("thread") == resolve_id)
+                    if not tied:
+                        self._send_json(409, {"error": "that suggestion is no longer open",
+                                               "remedy": "reload the page"})
+                        return
+                if note_id is None:
+                    done = self._publish_resolve(d, meta, note, resolve_id, sp)
                 else:
-                    tied = (outcome["outcome"] == "resolve" and outcome["state"] == "proposed"
-                            and (outcome["payload"] or {}).get("thread") == resolve_id)
-                if not tied:
-                    self._send_json(409, {"error": "that suggestion is no longer open",
-                                           "remedy": "reload the page"})
+                    done = self._publish_note(d, meta, by_id, note, body_sha, sp)
+                if done.get("status"):
+                    self._send_json(done.pop("status"), done)
                     return
-            if note_id is None:
-                done = self._publish_resolve(d, meta, note, resolve_id)
-            else:
-                done = self._publish_note(d, meta, by_id, note, body_sha)
-            if done.get("status"):
-                self._send_json(done.pop("status"), done)
-                return
-            if outcome is not None:
-                cw_ask.mark_outcome(d, oid, "done" if note_id is None else "published", on_event=emit)
-            if note_id is not None:
-                self._drop_from_page_notes(d, {note_id})
-                emit("posted", {"kind": "note", "id": note_id, "ok": True, "state": "posted"})
-            else:
-                emit("posted", {"kind": "resolve", "id": note.get("gh_thread_id"), "ok": True})
-            meta2, render_error = self._render_page(d, meta, key, wid)
+                if outcome is not None:
+                    cw_ask.mark_outcome(d, oid, "done" if note_id is None else "published", on_event=emit)
+                if note_id is not None:
+                    self._drop_from_page_notes(sp.parent, {note_id})
+                    emit("posted", {"kind": "note", "id": note_id, "ok": True, "state": "posted"})
+                else:
+                    emit("posted", {"kind": "resolve", "id": note.get("gh_thread_id"), "ok": True})
+                meta2, render_error = self._render_page(d, meta, key, wid, sp)
         if render_error:
             done["render_error"] = render_error
         else:
             emit("rebuilt", {"rev": meta2["rev"], "page": "final", "fragments": []})
         self._send_json(200, {"ok": True, **done})
 
-    def _publish_resolve(self, d, meta, note, resolve_id):
+    def _publish_resolve(self, d, meta, note, resolve_id, sp):
         if not cw_ask.is_root_thread(note):
             return {"status": 409, "error": "that is not a GitHub review thread"}
         if note.get("resolved"):
             return {}
-        result = cw_run._notes(meta, ["resolve", "--state", str(d / "state.json"),
-                                      "--thread-id", note["gh_thread_id"]])
+        result = self._gh_write(meta, ["resolve", "--state", str(sp),
+                                       "--thread-id", note["gh_thread_id"]])
         if result.returncode != 0:
             return {"status": 502, "error": result.stderr.strip()[-500:] or "gh failed",
                     "remedy": "check gh auth status, then try again"}
         return {}
 
-    def _publish_note(self, d, meta, by_id, note, body_sha):
+    def _publish_note(self, d, meta, by_id, note, body_sha, sp):
         if note.get("state") != "draft" or note.get("origin") != "local":
             return {"status": 409, "error": "only a local draft can be published",
                     "remedy": "reload the page"}
@@ -2196,20 +2114,20 @@ class _Handler(BaseHTTPRequestHandler):
         elif note.get("stale"):
             return {"status": 409, "error": "this draft's line no longer matches the diff",
                     "remedy": "reply in a thread, or comment on a current line"}
-        info = self._review_info(meta, d)
+        info = self._review_info(meta, sp)
         if info is None:
             return {"status": 502, "error": "could not check for a pending review", "remedy": "try again"}
         if info.get("review_id"):
             return {"status": 409, "error": "you have a pending review on this PR",
                     "remedy": "Submit review, or finish it on GitHub"}
-        result = cw_run._notes(meta, ["publish", "--state", str(d / "state.json"), "--id", note["id"]])
+        result = self._gh_write(meta, ["publish", "--state", str(sp), "--id", note["id"],
+                                       *self._diff_args(d, sp)])
         if result.returncode != 0:
             error = result.stderr.strip()[-500:] or "gh failed"
             # A lost response can leave the comment on GitHub with the draft still local: sync's
             # dedupe turns such a draft into a posted note.
-            self._post_sync(d, meta, cw_store.read_json(d / "state.json"))
-            synced = next((n for n in (cw_store.read_json(d / "state.json") or {}).get("notes", [])
-                           if n["id"] == note["id"]), {})
+            synced_st = self._post_sync(d, meta, cw_store.read_json(sp), sp)
+            synced = next((n for n in (synced_st or {}).get("notes", []) if n["id"] == note["id"]), {})
             if synced.get("state") == "posted":
                 return {"id": note["id"], "gh_url": synced.get("gh_url")}
             unclear = "timed out" in error or ("gh api failed" in error and not re.search(r"\b4\d\d\b", error))
@@ -2222,15 +2140,23 @@ class _Handler(BaseHTTPRequestHandler):
             info = {}
         return {"id": note["id"], "gh_url": info.get("gh_url")}
 
-    def _render_page(self, d, meta, key, wid):
+    @staticmethod
+    def _diff_args(d, sp):
+        """A user's state.json sits in users/<id>/, away from raw.diff, which notes.py looks for beside it."""
+        return [] if sp.parent == d else ["--diff", str(d / "raw.diff")]
+
+    def _render_page(self, d, meta, key, wid, sp=None):
+        session = self._hosted_session()
+        if session:
+            cw_store.split_user_state(d, session)
         return render_page(self.server.cw_daemon, d, meta, key, wid)
 
     @staticmethod
-    def _drop_from_page_notes(d, delivered_ids):
-        page_notes = cw_store.read_json(d / "page-notes.json")
+    def _drop_from_page_notes(ud, delivered_ids):
+        page_notes = cw_store.read_json(ud / "page-notes.json")
         if isinstance(page_notes, dict):
             remaining = [n for n in page_notes.get("notes", []) if n.get("id") not in delivered_ids]
-            cw_store.write_json(d / "page-notes.json", {"notes": remaining})
+            cw_store.write_json(ud / "page-notes.json", {"notes": remaining})
 
     def _route_rpc(self):
         if not self._check_host() or not self._check_token_header() or not self._check_origin():
@@ -2957,14 +2883,24 @@ def _mark_interrupted():
             cw_agent.fail_interrupted_reloads(d)
 
 
+def _anchor_ok(n):
+    if n.get("anchor_text") is None:
+        return True
+    line = n.get("anchor_line")
+    return (isinstance(n["anchor_text"], str) and isinstance(n.get("path"), str) and n.get("side") in ("LEFT", "RIGHT")
+            and isinstance(line, int) and not isinstance(line, bool))
+
+
 def _has_local_drafts(d):
-    page_notes = cw_store.read_json(d / "page-notes.json")
-    if page_notes and page_notes.get("notes"):
-        return True
-    state = cw_store.read_json(d / "state.json")
-    if state and any(n.get("origin") == "local" and n.get("state") == "draft"
-                      for n in (state.get("notes") or [])):
-        return True
+    for base in [d, *sorted(d.glob("users/*"))]:
+        page_notes = cw_store.read_json(base / "page-notes.json")
+        if page_notes and page_notes.get("notes"):
+            return True
+        state = cw_store.read_json(base / "state.json")
+        states = ("draft",) if base == d else ("draft", "in_review")
+        if state and any(n.get("origin") == "local" and n.get("state") in states
+                          for n in (state.get("notes") or [])):
+            return True
     return False
 
 
