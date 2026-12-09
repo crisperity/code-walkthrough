@@ -1477,3 +1477,71 @@ def test_full_turn_refused_without_bwrap(monkeypatch, tmp_path):
     assert record["status"] == "error"
     assert record["error"] == "Full access needs bubblewrap with overlayfs, which this machine lacks"
     assert record["remedy"] == "install bubblewrap (Linux only); Review mode still works"
+
+
+def _hosted_thread_argv(monkeypatch, owner, available=True):
+    import cw_llm
+
+    seen = []
+    monkeypatch.setattr(cw_llm, "hosted_confinement_available", lambda *a, **k: available)
+    monkeypatch.setattr(cw_ask, "_stream_once", lambda argv, *a, **k: seen.append(argv) or 1 / 0)
+    with cw_testlib.temp_home() as home:
+        d = _claude_done(home)
+        record = cw_ask.answer(d, "q1", cw_ask.validate_anchor(dict(ANCHOR_SECTION)), "why?", owner=owner)
+    return d, record, seen
+
+
+def _mcp_args(argv):
+    config = next(a for a in argv if a.startswith("--mcp-config="))
+    return json.loads(config.split("=", 1)[1])["mcpServers"]["cw"]["args"]
+
+
+def test_hosted_thread_turn_runs_behind_the_hosted_prefix(monkeypatch):
+    d, _record, [argv] = _hosted_thread_argv(monkeypatch, 42)
+    ud = d / "users" / "42"
+    assert argv[0] == "bwrap" and "--clearenv" in argv
+    assert argv[argv.index("CLAUDE_CONFIG_DIR") + 1] == str(ud / "claude")
+    assert argv[argv.index("--") + 1] == "claude"
+    args = _mcp_args(argv)
+    assert args[args.index("--user-dir") + 1] == str(ud)
+
+    _d, _record, [local] = _hosted_thread_argv(monkeypatch, None)
+    assert local[0] == "claude" and "--user-dir" not in _mcp_args(local)
+
+
+def test_hosted_thread_turn_refused_without_bwrap(monkeypatch):
+    _d, record, seen = _hosted_thread_argv(monkeypatch, 42, available=False)
+    assert not seen and record["status"] == "error" and record["error"] == "threads need bwrap on this host"
+
+
+def test_hosted_thread_turn_refused_on_a_non_claude_profile():
+    with cw_testlib.temp_home() as home:
+        d = _done(home)
+        cw_testlib.write_config(home, {"k": {"kind": "openai", "model": "m", "base_url": "http://127.0.0.1:1"}}, {"ask": "k"})
+        record = cw_ask.answer(d, "q1", cw_ask.validate_anchor(dict(ANCHOR_SECTION)), "why?", owner=42)
+    assert record["status"] == "error" and record["error"] == "hosted threads need a claude-code profile"
+
+
+def test_state_notes_and_thread_text_read_only_the_owners_in_review_notes():
+    with cw_testlib.temp_home() as home:
+        d = _claude_done(home)
+        mine = {"id": "n-mine", "origin": "local", "state": "in_review", "path": "foo.py", "line": 2,
+                "author": "alice", "body": "my pending words"}
+        cw_store.write_json(d / "state.json", {"notes": []})
+        for uid, note in ((42, mine), (43, {**mine, "id": "n-theirs", "body": "their pending words"})):
+            (d / "users" / str(uid)).mkdir(parents=True)
+            cw_store.write_json(d / "users" / str(uid) / "state.json", {"notes": [note]})
+        assert [n["id"] for n in cw_ask._state_notes(d, 42)] == ["n-mine"]
+        assert cw_ask._state_notes(d, None) == []
+        anchor = lambda nid: {"kind": "thread", "note_id": nid}  # noqa: E731
+        assert "my pending words" in cw_ask._thread_text(d, anchor("n-mine"), 42)
+        assert cw_ask._thread_text(d, anchor("n-theirs"), 42) == ""
+
+
+def test_finalise_stale_keeps_the_records_owner():
+    with cw_testlib.temp_home() as home:
+        d = _claude_done(home)
+        cw_ask.begin_turn(d, "q-dead", ANCHOR_SECTION, "c", owner=42)
+        cw_ask.finalise_stale(d, set())
+        final = cw_ask.read_qa(d)[-1]
+        assert (final["qid"], final["status"], final["owner"]) == ("q-dead", "error", 42)

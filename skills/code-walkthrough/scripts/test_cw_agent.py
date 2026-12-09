@@ -550,7 +550,7 @@ def test_discard_registers_a_holder_and_a_holderless_lock_queues_with_a_label(mo
             assert seen == ["discard"] and str(d) not in daemon._edit_holders
 
             events = []
-            monkeypatch.setattr(daemon.hub, "emit", lambda k, w, ev, data: events.append((ev, data)))
+            monkeypatch.setattr(daemon.hub, "emit", lambda k, w, ev, data, owner=None: events.append((ev, data)))
             lock = daemon.edit_lock(d)
             lock.acquire()
             try:

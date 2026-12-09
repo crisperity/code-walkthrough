@@ -100,7 +100,7 @@ def test_read_env_refuses_unknown_owner(hosted_home, repo):
         cw_store.read_env(repo)
 
 
-def test_notes_writes_never_carry_pat_but_reads_do(hosted_home, tmp_path):
+def test_notes_writes_carry_only_the_users_token_never_the_pat(hosted_home, tmp_path):
     repo = tmp_path / "work"
     repo.mkdir()
     meta = {"repo": str(repo), "gh_repo": "acme/widget", "pr": 7}
@@ -120,9 +120,12 @@ def test_notes_writes_never_carry_pat_but_reads_do(hosted_home, tmp_path):
     with cw_testlib.fake_gh(tmp_path, threads=[]) as gh:
         for args in writes:
             before = len(gh.log())
-            cw_run._notes(meta, args)
+            with pytest.raises(cw_store.CWError):
+                cw_run._notes(meta, args)
+            assert len(gh.log()) == before, f"{args[0]} reached gh without a user token"
+            cw_run._notes(meta, args, token="gho_user")
             assert len(gh.log()) > before, f"{args[0]} never reached gh, the check proves nothing"
-        assert {e["gh_token_value"] for e in gh.log()} == {None}
+        assert {e["gh_token_value"] for e in gh.log()} == {"gho_user"}
         assert not any(SENTINEL in json.dumps(e) for e in gh.log())
 
         assert cw_run._gh(meta, ["api", "repos/acme/widget/pulls/7/comments"]).returncode == 0

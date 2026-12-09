@@ -19,9 +19,11 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import cw_index  # noqa: E402
 import cw_llm  # noqa: E402
 import cw_mcp  # noqa: E402
 import cw_run  # noqa: E402
@@ -44,6 +46,9 @@ DELTA_INTERVAL_S = 0.1
 DETAIL_MAX = 200
 MCP_PREFIX = "mcp__cw__"
 THREAD_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_daily = os.environ.get("CW_DAILY_THREAD_TOKENS", "").strip()
+DAILY_THREAD_TOKENS = int(_daily) if _daily.isdecimal() and int(_daily) > 0 else 2_000_000
+MAX_INFLIGHT_THREADS = 2
 
 
 def validate_anchor(anchor):
@@ -251,6 +256,36 @@ def read_qa(d, limit=None):
     return turns[-limit:] if limit is not None else turns
 
 
+class ThreadLimit(cw_store.CWError):
+    """The reviewer already has MAX_INFLIGHT_THREADS turns running."""
+
+
+def _owned(record, owner):
+    """Hosted turns carry their reviewer's GitHub id; localhost records stay untagged."""
+    if owner is not None:
+        record["owner"] = owner
+    return record
+
+
+def tokens_today(owner):
+    """Input + output tokens of the turns `owner` started since local midnight, over every walkthrough.
+    Tokens, not dollars: claude-code records have cost_usd None."""
+    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    total = 0
+    # ponytail: reads every qa.jsonl in the store per ask; a per-day ledger if the store grows large
+    for qa in cw_store.store_root().glob("*/*/qa.jsonl"):
+        try:
+            if qa.stat().st_mtime < midnight.timestamp():
+                continue
+        except OSError:
+            continue
+        for r in read_qa(qa.parent):
+            if r.get("owner") == owner and r.get("started_at") and cw_index._ts(r["started_at"]) >= midnight:
+                usage = r.get("usage") or {}
+                total += (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+    return total
+
+
 def read_threads(d):
     """{thread_id: {"turns": [folded turns in order], "resolved": bool, "outcomes": [folded]}};
     resolved is the latest resolve event for the thread, False when there is none."""
@@ -274,9 +309,12 @@ class OutcomeError(cw_store.CWError):
         self.kind = kind
 
 
-def _state_notes(d):
-    st = cw_store.read_json(Path(d) / "state.json") or {}
-    return [n for n in st.get("notes", []) if isinstance(n, dict)]
+def _state_notes(d, owner=None):
+    if owner is not None:
+        notes_ = cw_store.user_notes(d, owner)
+    else:
+        notes_ = (cw_store.read_json(Path(d) / "state.json") or {}).get("notes", [])
+    return [n for n in notes_ if isinstance(n, dict)]
 
 
 def is_root_thread(n):
@@ -734,10 +772,10 @@ THREAD_TEXT_CAP = 8000
 THREAD_COMMENT_CAP = 2000
 
 
-def _thread_text(d, anchor):
+def _thread_text(d, anchor, owner=None):
     if anchor.get("kind") != "thread":
         return ""
-    state_notes = _state_notes(d)
+    state_notes = _state_notes(d, owner)
     root = next((n for n in state_notes if n["id"] == anchor["note_id"]), None)
     if root is None:
         return ""
@@ -865,7 +903,7 @@ def _references_body(d, refs, many):
     return body, hunks
 
 
-def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=None):
+def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=None, owner=None):
     d = Path(d)
     anchors = anchors or [anchor]
     anchor = anchors[0]
@@ -905,7 +943,7 @@ def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=Non
     overview_verdict = _overview_verdict(d)
     if overview_verdict:
         parts.append(overview_verdict)
-    thread_text = _thread_text(d, anchor)
+    thread_text = _thread_text(d, anchor, owner)
     if thread_text:
         parts.append(thread_text)
     candidates = _candidates_text(d, anchors)
@@ -928,12 +966,13 @@ def build_prompt(d, anchor, question, thread_id=None, resumed=False, anchors=Non
 
 
 def begin_turn(d, qid, anchor, comment, thread_id=None, on_event=None, source="user", anchors=None,
-               mode="review"):
+               mode="review", owner=None):
     """Persist the comment as a pending record before any model work, so it survives a crash
     and shows up in GET /qa while the turn is queued."""
     record = _with_anchors({"qid": qid, "thread_id": thread_id or qid, "anchor": anchor, "comment": comment,
                             "question": comment, "started_at": cw_store.now_iso(), "status": "pending",
                             "source": source, "mode": mode}, anchors)
+    _owned(record, owner)
     _append_qa(d, record)
     if on_event:
         on_event("thread", {"kind": "turn", "record": record})
@@ -952,12 +991,12 @@ def finalise_stale(d, in_flight):
     mid-turn) with an error record, so the page stops showing it as working."""
     for r in read_qa(d):
         if r.get("status") == "pending" and r["qid"] not in in_flight:
-            _append_qa(d, _with_anchors({
+            _append_qa(d, _owned(_with_anchors({
                 "qid": r["qid"], "thread_id": r["thread_id"], "anchor": r.get("anchor"),
                 "comment": r["comment"], "question": r["question"], "source": r["source"], "mode": r["mode"],
                 "started_at": r.get("started_at"), "finished_at": cw_store.now_iso(),
                 "status": "error", "error": "turn was interrupted",
-                "remedy": "send the comment again"}, r.get("anchors")))
+                "remedy": "send the comment again"}, r.get("anchors")), r.get("owner")))
             sweep_outcomes(d, r["qid"], r["thread_id"])
     fail_interrupted_tasks(d, in_flight)
 
@@ -1085,7 +1124,11 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
     system = _system_prompt(ctx)
     if full:
         system += "\n\n" + (SKILL_DIR / "prompts" / "agent.md").read_text()
-    mcp_config = cw_mcp.outcome_mcp_config(d, qid, mode)
+    owner = record.get("owner")
+    ud = cw_store.user_dir(d, owner) if owner is not None else None
+    if ud and (full or not cw_llm.hosted_confinement_available()):
+        raise cw_store.CWError("threads need bwrap on this host")
+    mcp_config = cw_mcp.outcome_mcp_config(d, qid, mode, user_dir=ud)
     agent = cw_llm.valid_agent((cw_store.read_meta(d) or {}).get("claude"))
     cdir = agent and agent["config_dir"]
     prior = _thread_session(d, thread_id, mode)
@@ -1094,7 +1137,7 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
         raise cw_store.CWError("Full access needs bubblewrap with overlayfs, which this machine lacks",
                                "install bubblewrap (Linux only); Review mode still works")
     cwd = Path(prepare()) if full else d / "head"
-    gh_token = cw_run.agent_gh_token(cw_store.read_meta(d))
+    gh_token = None if ud else cw_run.agent_gh_token(cw_store.read_meta(d))
     env = {**(cw_llm.no_push_env() if full else {}), **({"CLAUDE_CONFIG_DIR": cdir} if cdir else {}),
            **({"GH_TOKEN": gh_token} if gh_token else {})} or None
 
@@ -1114,7 +1157,9 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
         else:
             argv = cw_llm.thread_argv(
                 profile, system, mcp_config=mcp_config, add_dir=ctx, session_id=session_id, resume=resume)
-        prompt = build_prompt(d, anchor, question, thread_id, resumed=bool(resume), anchors=anchors)
+            if ud:
+                argv = cw_llm.hosted_confine_prefix(d, ud, qid, config_dir=cdir) + argv
+        prompt = build_prompt(d, anchor, question, thread_id, resumed=bool(resume), anchors=anchors, owner=owner)
         return _stream_once(
             argv, prompt, cwd=cwd, timeout=config["timeout_s"], qid=qid,
             thread_id=thread_id, on_event=on_event, live=live,
@@ -1203,7 +1248,7 @@ def _openai_tools(d, qid, thread_id, on_event, live):
 
 
 def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, source="user", anchors=None,
-           mode="review", prepare=None, after_turn=None):
+           mode="review", prepare=None, after_turn=None, owner=None):
     """Never raises: everything that can fail, including loading config and resolving the
     thread profile, runs inside the try below so a misconfigured role lands as an ordinary
     status: "error" record instead of killing the daemon's background thread silently.
@@ -1218,6 +1263,7 @@ def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, s
         "error": None, "remedy": None, "profile": None, "model": None, "session_id": None,
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None},
     }, anchors)
+    _owned(record, owner)
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": None}
 
     try:
@@ -1248,6 +1294,8 @@ def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, s
                 _claude_turn(d, record, profile, config, anchor, question, on_event, live, on_usage,
                              anchors=anchors, prepare=prepare)
             else:
+                if owner is not None:
+                    raise cw_store.CWError("hosted threads need a claude-code profile")
                 write_turn_anchor(d, qid, record["thread_id"], anchor, question, source, anchors=anchors)
                 prompt = build_prompt(d, anchor, question, record["thread_id"], anchors=anchors)
                 messages = [
