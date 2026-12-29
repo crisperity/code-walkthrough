@@ -734,6 +734,8 @@ def _hosted_threads_refusal():
         profiles = [None]
     if any(p is None or p.get("kind") != "claude-code" for p in profiles):
         return NO_CLAUDE_PROFILE_MSG
+    if cw_llm.hosted_credential_missing():
+        return cw_llm.HOSTED_CREDENTIAL_MSG
     return None
 
 THREAD_TURN_CAP = 20
@@ -2715,10 +2717,7 @@ class Daemon:
             error = None
             try:
                 meta = cw_store.read_meta(d) or {}
-                agent = cw_llm.valid_agent(meta.get("claude"))
-                confine = None if owner is None else cw_llm.hosted_confine_prefix(
-                    d, cw_store.user_dir(d, owner),
-                    config_dir=agent and agent["config_dir"])
+                confine = None if owner is None else cw_llm.hosted_confine_prefix(d, cw_store.user_dir(d, owner))
                 resolution = applied or cw_run.resolve_one_thread(
                     d, meta, cw_store.load_config(), thread_id, confine=confine)
                 with cw_store.dir_lock(d):

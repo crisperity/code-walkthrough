@@ -151,6 +151,7 @@ def test_read_env_is_referenced_only_by_read_paths():
 
 
 def test_harden_env_sets_empty_gh_config_and_workers_inherit_it(hosted_home, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     cw_store.harden_env()
     env = cw_llm.claude_env()
     assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
@@ -231,6 +232,25 @@ def test_read_env_rewrites_a_deleted_or_non_executable_askpass(hosted_home):
     assert os.access(cw_store.read_env("acme/widget")["GIT_ASKPASS"], os.X_OK)
     askpass.unlink()
     assert os.access(cw_store.read_env("acme/widget")["GIT_ASKPASS"], os.X_OK)
+
+
+def test_hosted_claude_runs_only_on_the_servers_own_credential(hosted_home, monkeypatch, tmp_path):
+    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(cw_llm.subprocess, "Popen", lambda *a, **k: pytest.fail("claude was spawned"))
+    profile = {"model": "sonnet", "config_dir": str(tmp_path / "personal")}
+    for spawn in (lambda: cw_llm.claude_call(profile, "s", "p", cwd=tmp_path, tools=""),
+                  lambda: cw_llm.claude_stream(["claude"], "p", cwd=tmp_path, timeout=1, on_line=print)):
+        with pytest.raises(cw_llm.LLMError) as e:
+            spawn()
+        assert e.value.kind == "auth" and e.value.remedy
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "tok")
+    for k in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_PROFILE"):
+        monkeypatch.setenv(k, "1")
+    env = cw_llm.claude_env(profile)
+    assert env["CLAUDE_CONFIG_DIR"] == str(hosted_home / "claude-hosted")
+    assert not [k for k in env if k.startswith("CLAUDE_CODE_USE_") or k in cw_llm._HOSTED_AUTH_DROP]
 
 
 def test_service_install_aborts_on_a_broken_hosted_config(hosted_home, monkeypatch, capsys):

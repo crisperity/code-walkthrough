@@ -60,6 +60,7 @@ def threads_open(monkeypatch, tmp_path, hosted):
     _d, daemon, _gh = hosted
     monkeypatch.setattr(cw_llm, "hosted_confinement_available", lambda *a, **k: True)
     monkeypatch.setattr(cw_llm, "hosted_confine_prefix", lambda *a, **k: [])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     monkeypatch.setattr(cw_server.cw_store, "role_profile", lambda *a, **k: {"kind": "claude-code", "model": "sonnet"})
     with cw_testlib.fake_claude(tmp_path / "c", {"sonnet": [cw_testlib.claude_stream_entry(["because"])]}):
         yield
@@ -122,6 +123,16 @@ def test_threads_are_refused_without_a_claude_code_profile(hosted, repos, thread
     monkeypatch.setattr(cw_server.cw_store, "role_profile", lambda *a, **k: {"kind": "openai", "model": "m"})
     alice = Reviewer(daemon, "alice", d)
     assert _comment(alice) == (503, {"error": "hosted threads need a claude-code profile"})
+    assert not cw_ask.read_qa(d)
+
+
+def test_threads_are_refused_without_a_server_credential(hosted, repos, threads_open, monkeypatch):
+    d, daemon, _gh = hosted
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    alice = Reviewer(daemon, "alice", d)
+    assert _comment(alice) == (503, {"error": cw_llm.HOSTED_CREDENTIAL_MSG})
+    assert alice.api("POST", "resolve-thread", {"thread_id": "t"})[0] == 503
     assert not cw_ask.read_qa(d)
 
 

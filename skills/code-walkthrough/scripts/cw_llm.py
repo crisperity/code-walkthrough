@@ -38,6 +38,10 @@ _CLAUDE_ENV_DROP = (
     "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_AGENT_SDK_VERSION",
 )
+_HOSTED_AUTH_DROP = (
+    "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+)
 _CLAUDE_NOT_ON_PATH_REMEDY = (
     "install Claude Code and log in, or point the role at an openai profile, then cw_mcp.py stop"
 )
@@ -232,11 +236,33 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+HOSTED_CREDENTIAL_MSG = "hosted mode needs ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN in the daemon's environment"
+_HOSTED_CREDENTIAL_REMEDY = "set an API key, or run `claude setup-token` for an OAuth token, then restart the daemon"
+
+
+def hosted_credential_missing():
+    return bool(cw_store.hosted()) and not (
+        os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
+
+
+def _hosted_claude_env(env):
+    """Hosted: claude runs on the server's own credential in a config dir of its own, never the
+    host's login or another auth source. Returns env as is on localhost."""
+    if not cw_store.hosted():
+        return env
+    if hosted_credential_missing():
+        raise LLMError(HOSTED_CREDENTIAL_MSG, kind="auth", remedy=_HOSTED_CREDENTIAL_REMEDY)
+    cdir = str(cw_store.home() / "claude-hosted")
+    env = {k: v for k, v in env.items()
+           if k not in _HOSTED_AUTH_DROP and not k.startswith("CLAUDE_CODE_USE_")}
+    return {**env, "CLAUDE_CONFIG_DIR": cdir, "ANTHROPIC_CONFIG_DIR": cdir}
+
+
 def claude_env(profile=None):
     env = {k: v for k, v in os.environ.items() if k not in _CLAUDE_ENV_DROP}
     if profile and profile.get("config_dir"):
         env["CLAUDE_CONFIG_DIR"] = profile["config_dir"]
-    return env
+    return _hosted_claude_env(env)
 
 
 _NO_PUSH_PROTOCOLS = ("https", "http", "ssh", "git", "file", "ext")
@@ -637,16 +663,15 @@ def _hosted_exe_binds(name):
     return binds, os.path.dirname(exe)
 
 
-def hosted_confine_prefix(d, ud, qid=None, *, config_dir=None):
+def hosted_confine_prefix(d, ud, qid=None):
     """bwrap argv for a hosted reviewer's thread worker. Unlike confine_prefix this starts from an empty
     root and adds what the worker needs, so the store, PATs, OAuth secret, other walkthroughs, other
     users' files and $HOME do not exist inside; the environment is an allowlist too, so no GitHub token
-    reaches it. Only the network is shared (the model API). The host's Claude credentials are bound into
-    the user's own config dir, the one place it can write."""
+    reaches it. Only the network is shared (the model API). The host's Claude login is never bound; the
+    worker authenticates from the environment and writes only its own config dir."""
     d, ud = Path(d), Path(ud)
     cdir = ud / "claude"
     cdir.mkdir(parents=True, exist_ok=True)
-    host_cdir = claude_dir(Path.home(), config_dir)
     prefix = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
     for p in ("/usr", "/lib", "/lib32", "/lib64", "/bin", "/sbin"):
@@ -673,8 +698,7 @@ def hosted_confine_prefix(d, ud, qid=None, *, config_dir=None):
         anchor, outcomes = d / "turns" / f"{qid}.anchor.json", d / "turns" / f"{qid}.outcomes.jsonl"
         outcomes.touch()
         prefix += ["--ro-bind-try", str(anchor), str(anchor), "--bind", str(outcomes), str(outcomes)]
-    prefix += ["--bind", str(cdir), str(cdir),
-               "--ro-bind-try", str(host_cdir / ".credentials.json"), str(cdir / ".credentials.json")]
+    prefix += ["--bind", str(cdir), str(cdir)]
     prefix += ["--clearenv", "--setenv", "HOME", "/tmp", "--setenv", "CLAUDE_CONFIG_DIR", str(cdir),
                "--setenv", "PATH", ":".join(path_dirs + ["/usr/local/bin", "/usr/bin", "/bin"])]
     for key in _HOSTED_ENV_KEEP:
@@ -753,7 +777,7 @@ def claude_stream(argv, prompt, *, cwd, timeout, on_line, on_spawn=None, env=Non
     try:
         try:
             proc = subprocess.Popen(
-                argv, cwd=cwd, env={**claude_env(), **(env or {})}, stdin=subprocess.PIPE,
+                argv, cwd=cwd, env=_hosted_claude_env({**claude_env(), **(env or {})}), stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
             )
         except FileNotFoundError as e:

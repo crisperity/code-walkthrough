@@ -199,10 +199,13 @@ Threads run `claude -p` and need a claude-code backend. Hosted, each worker runs
 The environment is cleared, so no GitHub token reaches the worker. The store, the PAT and OAuth
 secret files, app sessions, other walkthroughs and other reviewers' folders do not exist inside.
 
-The host's `.credentials.json` is bound read-only into the config dir. A worker cannot refresh
-it, so the host's Claude login must stay fresh (run `claude` as the daemon user now and then), or
-use a long-lived token instead: run `claude setup-token` and put `CLAUDE_CODE_OAUTH_TOKEN` in the
-daemon's environment, or set `ANTHROPIC_API_KEY`. Besides those two, only `PATH`, the locale
+Hosted mode needs its own AI credential: set `ANTHROPIC_API_KEY`, or run `claude setup-token` and
+set `CLAUDE_CODE_OAUTH_TOKEN`, in the daemon's environment. The host's personal Claude login is
+never used, by threads or by builds (builds run with the config dir `<home>/claude-hosted`). With
+neither variable set, no claude-code work starts: all thread routes, including history, answer 503
+naming the variables, and a build fails its model step with the same message. Builds drop other auth
+sources (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_*` providers, `ant` profiles and federation). The page, notes and posting keep working,
+and openai profiles are not affected. Besides those two variables, only `PATH`, the locale
 variables (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM` and the proxy variables (`HTTPS_PROXY`,
 `HTTP_PROXY`, `NO_PROXY`, `ALL_PROXY` and their lowercase forms) pass through, so keep credentials
 out of proxy URLs.
@@ -217,7 +220,7 @@ also be on the daemon's PATH, otherwise threads start and then fail.
 
 - Workers share the host's network namespace. A worker can reach services on localhost and the
   internet.
-- A worker can read its own model credential, both the environment variable and the bound file. A
+- A worker can read its own model credential from the environment. A
   prompt-injected PR could make a worker leak it. Use a scoped, low-limit key for hosted mode, not
   your own account's key.
 
@@ -236,6 +239,7 @@ with no access to it (carol).
 
 1. Deploy behind TLS as above. Check `https://<public_url>/health` returns `{"ok": true}`. Check
    `cw_mcp.py check` passes for the daemon user.
+   `check` needs the variables from `<home>/env` loaded in the shell.
 2. Add the repo's owner to `trust.orgs` or the repo to `trust.repos`, put the PAT in `pat_dir`, add
    the workflow, the secret and the variable, then open a PR with at least two changed files.
 3. Watch the workflow job: it should end green and the PR should get one sticky comment with a link.

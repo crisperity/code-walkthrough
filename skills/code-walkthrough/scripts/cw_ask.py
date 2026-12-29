@@ -1158,7 +1158,7 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
             argv = cw_llm.thread_argv(
                 profile, system, mcp_config=mcp_config, add_dir=ctx, session_id=session_id, resume=resume)
             if ud:
-                argv = cw_llm.hosted_confine_prefix(d, ud, qid, config_dir=cdir) + argv
+                argv = cw_llm.hosted_confine_prefix(d, ud, qid) + argv
         prompt = build_prompt(d, anchor, question, thread_id, resumed=bool(resume), anchors=anchors, owner=owner)
         return _stream_once(
             argv, prompt, cwd=cwd, timeout=config["timeout_s"], qid=qid,

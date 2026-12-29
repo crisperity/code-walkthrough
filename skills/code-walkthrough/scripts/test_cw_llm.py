@@ -824,15 +824,14 @@ def test_hosted_worker_cannot_read_anything_but_its_allowlist(tmp_path, monkeypa
         assert run(f"cat {path}").returncode != 0, name
     assert run(f"cat {home}/.claude/.credentials.json").returncode != 0
     mine = d / "users" / "1" / "claude"
-    ok = run(f"cat {d}/head/a.py {d}/ctx/analysis.json {mine}/.credentials.json && echo hi > {mine}/f "
+    assert run(f"cat {mine}/.credentials.json").returncode != 0
+    ok = run(f"cat {d}/head/a.py {d}/ctx/analysis.json && echo hi > {mine}/f "
              f"&& echo hi >> {d}/turns/q-aaaaaaaa.outcomes.jsonl && echo \"[${{GH_TOKEN-unset}}]\" && ls {d}/turns")
     assert ok.returncode == 0, ok.stderr
-    assert "codecred" in ok.stdout.replace("{}", "") and "[unset]" in ok.stdout
+    assert "code" in ok.stdout and "[unset]" in ok.stdout
     assert "q-bbbbbbbb" not in ok.stdout
     assert (mine / "f").read_text() == "hi\n"
     assert run(f"echo x > {d}/head/a.py").returncode != 0
-    assert run(f"echo x > {mine}/.credentials.json").returncode != 0
-    assert (home / ".claude" / ".credentials.json").read_text() == "cred"
     assert run("cat /proc/1/comm").stdout != Path("/proc/1/comm").read_text()
     assert int(run("ls /proc | grep -c '^[0-9]'").stdout) < 10
     for gone in ("/run", "/root", "/home/*/.ssh"):

@@ -1665,7 +1665,7 @@ def test_resolve_thread_confines_the_worker_only_for_a_hosted_owner(monkeypatch)
     seen = []
     monkeypatch.setattr(cw_server.cw_llm, "valid_agent", lambda agent: {"config_dir": "/cfg", "model": "sonnet"})
     monkeypatch.setattr(cw_server.cw_llm, "hosted_confine_prefix",
-                        lambda d, ud, qid=None, *, config_dir=None: ["bwrap", str(ud), config_dir])
+                        lambda d, ud, qid=None: ["bwrap", str(ud)])
     monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread",
                         lambda d, meta, config, tid, on_event=None, confine=None: seen.append(confine) or {"outcome": "none"})
     with cw_testlib.temp_home() as home:
@@ -1676,4 +1676,4 @@ def test_resolve_thread_confines_the_worker_only_for_a_hosted_owner(monkeypatch)
                 deadline = time.monotonic() + 5
                 while len(seen) < (1 if owner is None else 2) and time.monotonic() < deadline:
                     time.sleep(0.02)
-    assert seen == [None, ["bwrap", str(d / "users" / "7"), "/cfg"]]
+    assert seen == [None, ["bwrap", str(d / "users" / "7")]]
