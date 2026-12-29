@@ -1676,4 +1676,36 @@ def test_resolve_thread_confines_the_worker_only_for_a_hosted_owner(monkeypatch)
                 deadline = time.monotonic() + 5
                 while len(seen) < (1 if owner is None else 2) and time.monotonic() < deadline:
                     time.sleep(0.02)
-    assert seen == [None, ["bwrap", str(d / "users" / "7")]]
+    assert seen == [None, ["bwrap", str(d / "users" / "_resolve")]]  # never a reviewer's own drafts
+
+
+def test_resolve_thread_tells_every_waiting_reviewer_it_is_done(monkeypatch):
+    release, events = threading.Event(), []
+    monkeypatch.setattr(cw_server.cw_llm, "hosted_confine_prefix", lambda d, ud, qid=None: [])
+    monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread",
+                        lambda *a, **k: release.wait(5) and {"outcome": "none"})
+    with cw_testlib.temp_home() as home:
+        d = _resolve_thread_setup(home)
+        with running_daemon() as daemon:
+            monkeypatch.setattr(daemon.hub, "emit", lambda key, wid, ev, data, owner=None: events.append((ev, data, owner)))
+            for owner in (7, 8):
+                daemon.start_resolve_thread(KEY, WID, d, "T1", lambda m: ({"rev": 9}, None), owner=owner)
+            release.set()
+            done = lambda: {o for ev, data, o in events if data.get("status") == "done"}  # noqa: E731
+            deadline = time.monotonic() + 5
+            while done() != {7, 8} and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert done() == {7, 8}
+
+
+def test_negative_content_length_is_rejected_without_reading_the_body():
+    with cw_testlib.temp_home() as home:
+        _make_walkthrough(home)
+        with running_daemon() as daemon, socket.create_connection(("127.0.0.1", daemon.port), timeout=5) as sock:
+            sock.sendall(f"PUT /api/walkthrough/{KEY}/{WID}/notes HTTP/1.1\r\nHost: 127.0.0.1:{daemon.port}\r\n"
+                         f"X-CW-Token: {daemon.token}\r\nContent-Length: -1\r\n\r\n".encode())
+            assert sock.recv(100).startswith(b"HTTP/1.1 400")
+
+
+def test_a_stalled_client_is_timed_out():
+    assert 0 < cw_server._Handler.timeout <= 120

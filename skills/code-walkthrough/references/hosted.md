@@ -167,6 +167,14 @@ fail the step. With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` u
 done, failed, superseded or the wait ends (`wait-minutes`, default 20), then writes the comment.
 The Action's outputs are `url`, `status` and `head-sha`.
 
+`server-url` must be `https://` (plain `http` only for `localhost` and `127.0.0.1`), and the Action
+does not follow redirects on calls to the server, so the secret only goes to the server named.
+
+## Builds do not run PR code
+
+Symbol analysis is off in every language, because the language tools can run code from the repo or
+read files outside its checkout. Pages built in hosted mode have no symbol graph.
+
 ## Access rules
 
 Each request that touches a walkthrough checks the reviewer's access to its repo with their own
@@ -188,6 +196,8 @@ token, one `GET /repos/<owner>/<name>`, cached for 5 minutes per reviewer and re
 - Resolving a PR thread is gated like a new thread: over the budget it answers 429, and it needs
   push or triage (403). Its turns do not add to the budget or count toward the 2-thread cap. Each
   runs once per PR thread and is cached, so their cost is bounded by the PR's thread count.
+  Because the result is shared, its worker runs with its own `users/_resolve` folder and no
+  reviewer's drafts, and everyone waiting on the same thread gets the result.
 
 ## Where reviewer state lives
 

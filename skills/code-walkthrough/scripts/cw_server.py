@@ -756,6 +756,7 @@ FAILED_MSG = "walkthrough did not finish"
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60
 
     def log_message(self, *args):
         pass
@@ -899,7 +900,14 @@ class _Handler(BaseHTTPRequestHandler):
         return False, []
 
     def _read_body(self):
-        length = int(self.headers.get("Content-Length", 0) or 0)
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json(400, {"error": "bad Content-Length"})
+            return None, True
         if length > MAX_BODY:
             # ponytail: drain capped at 4x MAX_BODY; a Content-Length far beyond that can
             # still race a close against the client's write. Most routes check the token before
@@ -2511,7 +2519,7 @@ class Daemon:
         self._qids = set()
         self._qids_lock = threading.Lock()
         self._turns = {}
-        self._resolving = set()
+        self._resolving = {}
 
     def url(self, path):
         """The link to hand out for `path`: public and token-free hosted, `?k=` on localhost."""
@@ -2700,24 +2708,24 @@ class Daemon:
     def start_resolve_thread(self, key, wid, d, thread_id, render, owner=None):
         """-> (status, resolution): "done" with the applied resolution when it already exists,
         else "running" with the worker started (or already started by an earlier call)."""
-        emit = lambda ev, data: self.hub.emit(key, wid, ev, data, owner)  # noqa: E731
         applied = cw_run.applied_resolution(d, thread_id)
         token = (str(d), thread_id)
         with self._ask_locks_guard:
             if token in self._resolving:
+                self._resolving[token].add(owner)
                 return "running", None
-            self._resolving.add(token)
+            self._resolving[token] = {owner}
         with self._inflight_lock:
             self._asks += 1
         self._idle_since = None
         if applied is None:
-            emit("thread_resolution", {"thread_id": thread_id, "status": "running"})
+            self.hub.emit(key, wid, "thread_resolution", {"thread_id": thread_id, "status": "running"}, owner)
 
         def _target():
             error = None
             try:
                 meta = cw_store.read_meta(d) or {}
-                confine = None if owner is None else cw_llm.hosted_confine_prefix(d, cw_store.user_dir(d, owner))
+                confine = None if owner is None else cw_llm.hosted_confine_prefix(d, cw_store.user_dir(d, "_resolve"))
                 resolution = applied or cw_run.resolve_one_thread(
                     d, meta, cw_store.load_config(), thread_id, confine=confine)
                 with cw_store.dir_lock(d):
@@ -2726,15 +2734,17 @@ class Daemon:
                     error = f"page re-render failed: {render_error}"
             except Exception as e:
                 error = str(e) or type(e).__name__
+            with self._ask_locks_guard:
+                waiting = self._resolving.pop(token)
             try:
-                if error:
-                    emit("thread_resolution", {"thread_id": thread_id, "status": "failed", "error": error})
-                else:
-                    emit("thread_resolution", {"thread_id": thread_id, "status": "done", "resolution": resolution})
-                    emit("rebuilt", {"rev": meta2["rev"], "page": "final", "fragments": []})
+                for who in waiting:
+                    emit = lambda ev, data: self.hub.emit(key, wid, ev, data, who)  # noqa: E731
+                    if error:
+                        emit("thread_resolution", {"thread_id": thread_id, "status": "failed", "error": error})
+                    else:
+                        emit("thread_resolution", {"thread_id": thread_id, "status": "done", "resolution": resolution})
+                        emit("rebuilt", {"rev": meta2["rev"], "page": "final", "fragments": []})
             finally:
-                with self._ask_locks_guard:
-                    self._resolving.discard(token)
                 with self._inflight_lock:
                     self._asks -= 1
 

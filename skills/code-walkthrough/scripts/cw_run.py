@@ -266,7 +266,7 @@ def safe_path(d, rel):
         common = os.path.commonpath([str(real), str(root_real)])
     except ValueError:
         raise cw_store.CWError(f"refused: {rel!r}")
-    if common != str(root_real):
+    if common != str(root_real) or (root == d and real.relative_to(root_real).parts[:1] == ("users",)):
         raise cw_store.CWError(f"refused: {rel!r}")
     return root_real, real
 
@@ -317,8 +317,10 @@ def read_tools(d):
             result = subprocess.run(argv, capture_output=True, text=True, timeout=GREP_TIMEOUT)
         except subprocess.TimeoutExpired:
             return "grep timed out"
-        lines = (result.stdout or "").splitlines()[:GREP_MAX_LINES]
-        lines = [line[:GREP_MAX_CHARS] for line in lines]
+        lines = (result.stdout or "").splitlines()
+        if is_walkthrough_root:
+            lines = [line for line in lines if not line.startswith("users/")]
+        lines = [line[:GREP_MAX_CHARS] for line in lines[:GREP_MAX_LINES]]
         return "\n".join(lines)
 
     def _list_dir(args):

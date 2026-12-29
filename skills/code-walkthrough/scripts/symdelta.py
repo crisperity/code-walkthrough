@@ -38,6 +38,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent
 sys.path.insert(0, str(SCRIPT_DIR))
+import cw_store  # noqa: E402  hosted mode limits what may run over PR content
 from links import resolve_base, run_git  # noqa: E402  one owner for git helpers (subprocess + merge-base)
 from validate_analysis import is_test_path  # noqa: E402  one owner for test-path classification
 
@@ -1128,6 +1129,9 @@ def _finish(base, head, base_edges, head_edges, rename_map, language, resolver):
 
 
 def analyse_go(repo, base, head):
+    if cw_store.hosted():
+        # Language tools run PR code or read outside its checkout.
+        return {"language": None, "reason": "go symbol analysis is off in hosted mode"}
     build_extractor()
     rename_map = _rename_map(repo, base, head)
     try:
@@ -1144,6 +1148,8 @@ def analyse_lsp(repo, base, head, lang):
     """Shared by the three LSP-tier languages (typescript, python, rust); they differ only in
     their file extensions, dependency manifests, worktree prep and which server extract.py
     spawns via --lang."""
+    if cw_store.hosted():
+        return {"language": None, "reason": f"{lang} symbol analysis is off in hosted mode"}
     # Against the empty baseline every manifest reads as added, but there is no before side
     # for a dependency change to make incomparable, so the refusals below do not apply.
     if not is_empty_base(repo, base):
