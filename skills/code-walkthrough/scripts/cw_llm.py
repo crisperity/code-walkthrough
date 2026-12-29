@@ -308,6 +308,11 @@ def claude_usage(parsed):
     }
 
 
+def _with_instructions(profile, system):
+    text = profile.get("server_instructions")
+    return f"{system}\n\nInstructions from the server admin:\n{text}" if text else system
+
+
 def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300, confine=None):
     if not cwd or not Path(cwd).is_dir():
         raise LLMError(
@@ -318,7 +323,8 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
     argv = [
         "claude", "-p", "--safe-mode", "--restricted", f"--tools={tools}",
         "--strict-mcp-config", "--no-session-persistence", "--permission-prompts", "none",
-        f"--model={profile['model']}", "--output-format", "json", f"--system-prompt={system}",
+        f"--model={profile['model']}", "--output-format", "json",
+        f"--system-prompt={_with_instructions(profile, system)}",
     ]
     if schema:
         argv.append(f"--json-schema={json.dumps(schema)}")
@@ -383,7 +389,7 @@ def thread_argv(profile, system, *, mcp_config, add_dir, session_id=None, resume
         f"--mcp-config={json.dumps(mcp_config)}", f"--allowedTools={THREAD_ALLOWED}",
         "--permission-prompts", "none", f"--model={profile['model']}",
         "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-        f"--system-prompt={system}", f"--add-dir={add_dir}",
+        f"--system-prompt={_with_instructions(profile, system)}", f"--add-dir={add_dir}",
     ]
     return argv + (["--resume", resume] if resume else ["--session-id", session_id])
 
@@ -966,7 +972,10 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
         )
     total_tokens = 0
     for _round in range(max_rounds):
-        message, usage = chat(profile, messages, tools, timeout=timeout)
+        sent = messages
+        if profile.get("server_instructions"):
+            sent = [{**messages[0], "content": _with_instructions(profile, messages[0]["content"])}, *messages[1:]]
+        message, usage = chat(profile, sent, tools, timeout=timeout)
         if on_usage:
             on_usage(usage)
         messages.append(message)

@@ -475,11 +475,26 @@ def _validate_hosted(block, port):
         raise CWError("hosted mode needs an integer `port` in config.json", remedy="set `port` in config.json")
     if len({str(o).lower() for o in ci_files}) != len(ci_files):
         raise CWError("invalid hosted config: ci_owner_secret_files has owners that differ only in case", remedy=fix)
+    extra = block.get("instructions", {})
+    if (not isinstance(extra, dict)
+            or any(not (k == "*" or NAME_RE.fullmatch(k)) or not isinstance(v, str) or not v.strip()
+                   for k, v in extra.items())
+            or len({k.lower() for k in extra}) != len(extra)):
+        raise CWError('invalid hosted config: instructions must be an object of "*" or owner/name '
+                      "(unique ignoring case) -> non-empty string", remedy=fix)
     host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
     netloc = host + (f":{url_port}" if url_port and url_port != 443 else "")
     return {**{k: block[k] for k in HOSTED_KEYS}, "public_url": f"https://{netloc}", "netloc": netloc,
             "ci_secret_file": block.get("ci_secret_file"),
-            "ci_owner_secret_files": {str(o).lower(): p for o, p in ci_files.items()}}
+            "ci_owner_secret_files": {str(o).lower(): p for o, p in ci_files.items()},
+            "instructions": {k.lower(): v.strip() for k, v in extra.items()}}
+
+
+def server_instructions(gh_repo):
+    """The admin's hosted.instructions for owner/name: the "*" text, then the repo's. "" in localhost mode."""
+    extra = (hosted() or {}).get("instructions") or {}
+    keys = ["*"] + ([gh_repo.lower()] if gh_repo else [])
+    return "\n\n".join(extra[k] for k in keys if k in extra)
 
 
 @functools.cache

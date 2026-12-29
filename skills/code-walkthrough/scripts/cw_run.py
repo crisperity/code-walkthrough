@@ -159,6 +159,13 @@ def _agent_of(d):
     return cw_llm.valid_agent((cw_store.read_meta(d) or {}).get("claude"))
 
 
+def _role_profile(d, config, role):
+    """role_profile for a model call on walkthrough `d`, carrying the hosted admin's instructions."""
+    profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+    text = cw_store.server_instructions((cw_store.read_meta(d) or {}).get("gh_repo"))
+    return {**profile, "server_instructions": text} if profile and text else profile
+
+
 def gh_env(meta):
     """(repo, env) for a gh subprocess: this walkthrough's repo and the environment with
     both GH_TOKEN and GITHUB_TOKEN removed, so a shared daemon never posts under whichever
@@ -403,7 +410,7 @@ def _make_on_usage(d, role, on_event, config):
             u["calls"] += 1
             u["prompt_tokens"] += usage.get("prompt_tokens", 0)
             u["completion_tokens"] += usage.get("completion_tokens", 0)
-            profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+            profile = _role_profile(d, config, role)
             cost = cw_llm.cost_usd(profile, usage) if profile else None
             if cost is not None:
                 u["cost_usd"] = (u.get("cost_usd") or 0.0) + cost
@@ -678,7 +685,7 @@ def _submit_fragment_handler(d, n, batch_diff, seed, state, withheld=()):
 
 
 def _run_fragment_conversation(d, n, entry, config, on_event, role, extra_lines=None, hint=None, stub_paths=()):
-    profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+    profile = _role_profile(d, config, role)
     if profile is None:
         return False, None, [f"no profile for role {role}"], None
 
@@ -753,7 +760,7 @@ def _run_batch(d, n, entry, config, on_event):
     last_error = None
     stub_paths = set()
     for role in ("analysis", "escalate"):
-        profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+        profile = _role_profile(d, config, role)
         if profile is None:
             continue
         attempts += 1
@@ -883,7 +890,7 @@ def _run_prose(d, meta, config, on_event, batch_count):
     _, diff_files = parse_hunks(raw_diff)
     diff_paths = set(diff_files)
 
-    profile = cw_store.role_profile(config, "prose", agent=_agent_of(d))
+    profile = _role_profile(d, config, "prose")
     if profile is None:
         _emit_step(d, on_event, "prose", "failed", error="no profile for role prose")
         return "failed", ["no profile for role prose"]
@@ -1060,8 +1067,8 @@ def _run_visuals(d, meta, config, on_event, force=False):
         if not analysis or (not n_groups and not visuals.symbol_digest(symdelta) and not need_calls):
             _emit_step(d, on_event, "visuals", "skipped")
             return False
-        role = "visuals" if cw_store.role_profile(config, "visuals", agent=_agent_of(d)) else "prose"
-        profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+        role = "visuals" if _role_profile(d, config, "visuals") else "prose"
+        profile = _role_profile(d, config, role)
         if profile is None:
             _emit_step(d, on_event, "visuals", "failed", error="no profile for role prose")
             return False
@@ -1248,7 +1255,7 @@ def _run_glossary(d, meta, config, on_event, force=False):
         if not text:
             _emit_step(d, on_event, "glossary", "skipped")
             return False
-        profile = cw_store.role_profile(config, "prose", agent=_agent_of(d))
+        profile = _role_profile(d, config, "prose")
         if profile is None:
             _emit_step(d, on_event, "glossary", "failed", error="no profile for role prose")
             return False
@@ -1369,7 +1376,7 @@ def _run_small(d, meta, config, on_event):
     stub_paths = set()
     entry_paths = [f["path"] for f in seed["files"]]
     for role in ("prose", "escalate"):
-        profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+        profile = _role_profile(d, config, role)
         if profile is None:
             continue
         attempts += 1
@@ -1605,7 +1612,7 @@ def _thread_worker(d, n, seed, diffs, config, on_event=None, confine=None):
     (if any) the seed itself inlined."""
     name = f"thread-{n}"
     _emit_step(d, on_event, name, "running")
-    profile = cw_store.role_profile(config, "analysis", agent=_agent_of(d))
+    profile = _role_profile(d, config, "analysis")
     if profile is None:
         _emit_step(d, on_event, name, "failed", error="no profile for role analysis")
         return None

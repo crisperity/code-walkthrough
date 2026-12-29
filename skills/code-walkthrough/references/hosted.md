@@ -45,6 +45,18 @@ paths must be absolute. `ci_secret_file` and `ci_owner_secret_files` are optiona
 The daemon listens on `127.0.0.1:<port>` only, has no port fallback, and refuses to start if the
 port is taken.
 
+To give the agents your own instructions, add the optional `instructions` object to `hosted`:
+
+```json
+"instructions": {"*": "Write notes in plain English.", "acme/widgets": "Flag missing migrations."}
+```
+
+`*` applies to every repo and `owner/name` (any case) to that repo; when both match, `*` comes first.
+The text is appended to the system prompt of every model call that writes what reviewers read: build
+analysis, prose, visuals, glossary, PR thread resolutions, Ask and comment threads. It is read only
+from this file, at daemon start, so restart after editing. A rebuild keeps notes, prose and
+resolutions it carries over from earlier builds as they were written.
+
 Also set `CW_HOSTED=1` in the daemon's environment, for example in `<home>/env`, which the user
 service loads. With that marker set, a missing or broken `hosted` block stops the daemon instead of
 silently starting a localhost daemon. The daemon also refuses to start when `GH_TOKEN` or

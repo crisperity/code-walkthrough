@@ -49,6 +49,11 @@ def hosted_home(monkeypatch):
     ({"pat_dir": "pats"}, False),
     ({"github_client_secret_file": "secret"}, False),
     ({"github_client_id": ""}, False),
+    ({"instructions": {"*": "a", "acme/widgets": "b"}}, True),
+    ({"instructions": "a"}, False),
+    ({"instructions": {"acme": "a"}}, False),
+    ({"instructions": {"*": " "}}, False),
+    ({"instructions": {"Acme/w": "a", "acme/w": "b"}}, False),
 ])
 def test_hosted_validation(tmp_path, patch, ok):
     block = {**cw_testlib.hosted_config(tmp_path), **patch}
@@ -60,6 +65,16 @@ def test_hosted_validation(tmp_path, patch, ok):
     block = cw_store._validate_hosted(block, 1)
     assert block["public_url"] == "https://cw.test"
     assert block["pat_dir"] == str(tmp_path / "pats")
+
+
+@pytest.mark.parametrize("repo,expected", [("Acme/Widgets", "GLOBAL\n\nREPO"), ("other/x", "GLOBAL")])
+def test_admin_instructions_reach_the_system_prompt(hosted_home, tmp_path, repo, expected):
+    cw_testlib.hosted_config(hosted_home, instructions={"*": "GLOBAL", "acme/widgets": "REPO"})
+    cw_store.write_json(tmp_path / "meta.json", {"gh_repo": repo})
+    config = {"profiles": {"p": {"kind": "claude-code", "model": "m"}}, "roles": {"thread": "p"}}
+    profile = cw_run._role_profile(tmp_path, config, "thread")
+    argv = cw_llm.thread_argv(profile, "BASE", mcp_config={}, add_dir=tmp_path, session_id="s")
+    assert f"--system-prompt=BASE\n\nInstructions from the server admin:\n{expected}" in argv
 
 
 def _credential_fill(env, host):

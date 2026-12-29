@@ -1268,7 +1268,7 @@ def answer(d, qid, anchor, question, on_event=None, thread_id=None, live=None, s
 
     try:
         config = cw_store.load_config()
-        profile = cw_store.role_profile(config, "thread", agent=cw_llm.valid_agent((cw_store.read_meta(d) or {}).get("claude")))
+        profile = cw_run._role_profile(d, config, "thread")
         if profile is None:
             record.update(status="error", error="no thread role",
                           remedy="set roles.thread or roles.ask in config.json")
