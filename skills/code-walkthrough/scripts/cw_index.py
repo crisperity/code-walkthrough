@@ -363,8 +363,8 @@ def _slug(text):
 def _git_fetch(repo, specs, run):
     try:
         return run(["git", "-C", repo, "fetch", "origin", *specs], capture_output=True, text=True,
-                   timeout=cw_repo.CLONE_TIMEOUT_S).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+                   timeout=cw_repo.CLONE_TIMEOUT_S, env=cw_repo.fetch_env(repo)).returncode == 0
+    except (OSError, subprocess.TimeoutExpired, cw_store.CWError):
         return False
 
 
@@ -373,7 +373,7 @@ def _pr_info(parsed, repo, gh):
     if not os.path.isabs(repo):
         cwd = str(cw_repo.cache_root())
         os.makedirs(cwd, exist_ok=True)
-    out = gh({"repo": cwd}, ["pr", "view", str(parsed["pr"]), "--repo", parsed["gh_repo"], "--json",
+    out = gh({"repo": cwd, "gh_repo": parsed["gh_repo"]}, ["pr", "view", str(parsed["pr"]), "--repo", parsed["gh_repo"], "--json",
                              "baseRefName,headRefName,headRefOid,title,isCrossRepository"])
     try:
         info = json.loads(out.stdout) if out.returncode == 0 else None

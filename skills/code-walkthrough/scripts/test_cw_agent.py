@@ -45,21 +45,21 @@ def test_live_payload_agent_defaults_off(tmp_path, monkeypatch):
     (tmp_path / "home").mkdir()
     cw_testlib.write_config(tmp_path / "home", {"k": {"kind": "claude-code", "model": "sonnet"}}, {"thread": "k"})
     monkeypatch.setattr(cw_server.cw_llm, "confinement_available", lambda: True)
-    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b"}, tmp_path, "tok", 1)
+    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b"}, tmp_path, "tok", lambda p: p)
     assert live["agent"]["full"] is False and live["agent"]["trusted"] is None
     assert live["agent"]["full_off"] == {
         "reason": "Full access is off for this walkthrough", "fixable": "trust", "repo": "a/b", "org": "a",
         "remedy": "Trust this repo from the Threads panel, or add it to trust.repos in config.json"}
-    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b", "own_pr": True}, tmp_path, "tok", 1)
+    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b", "own_pr": True}, tmp_path, "tok", lambda p: p)
     assert {k: live["agent"][k] for k in ("full", "own_pr", "stale", "full_off", "trusted")} == {
         "full": True, "own_pr": True, "stale": False, "full_off": None, "trusted": {"by": "own_pr", "value": None}}
     assert live["agent"]["picker"]["models"] == ["haiku", "sonnet", "opus"] and live["agent"]["picker"]["repo"] == "a/b"
     monkeypatch.setattr(cw_server.cw_llm, "confinement_available", lambda: False)
-    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b", "own_pr": True}, tmp_path, "tok", 1)
+    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b", "own_pr": True}, tmp_path, "tok", lambda p: p)
     assert live["agent"]["full"] is False and live["agent"]["full_off"]["fixable"] is None
     assert live["agent"]["trusted"]["by"] == "own_pr"
     (tmp_path / "home" / "config.json").unlink()
-    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b", "own_pr": True}, tmp_path, "tok", 1)
+    live = cw_server._live_payload("k", "w", {"gh_repo": "a/b", "own_pr": True}, tmp_path, "tok", lambda p: p)
     assert live["agent"]["full_off"]["reason"] == "Full access needs a claude-code thread profile"
     off = cw_server._full_off({"own_pr": True}, tmp_path, {"roles": {"thread": "k"}, "profiles": {"k": {"kind": "x"}}})
     assert off[0] == 400 and "unknown kind" in off[1]["reason"]

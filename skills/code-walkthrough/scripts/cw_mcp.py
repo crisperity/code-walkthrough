@@ -170,6 +170,8 @@ def ensure_server():
     alone and replaced on the first call after it goes idle. Otherwise spawn and poll
     (CW_START_TIMEOUT)."""
     _write_scripts_dir()
+    if cw_store.hosted():
+        raise cw_store.CWError("daemon is hosted", remedy="hosted mode has no local bridge; use the public URL")
     info = cw_store.read_json(cw_store.server_json_path())
     if info:
         health = _probe_health(info.get("port"))
@@ -1098,6 +1100,9 @@ def cmd_check():
 
 
 def cmd_stop():
+    if cw_store.hosted():
+        print("hosted daemon: stop it with the service manager")
+        return 1
     if service_installed():
         _systemctl("stop", SERVICE)
     info = cw_store.read_json(cw_store.server_json_path())
@@ -1181,7 +1186,9 @@ def cmd_service(action):
         _systemctl("daemon-reload")
         _log(f"removed {SERVICE}; the daemon starts on demand again")
         return 0
-    cmd_stop()  # a daemon started on demand would hold the lock and make the unit exit
+    if cw_store.cli_guard(lambda: cw_store.hosted() and 0) == 1:  # only a broken hosted config aborts; cmd_stop's own codes do not
+        return 1
+    cw_store.cli_guard(cmd_stop)  # a daemon started on demand would hold the lock and make the unit exit
     _write_scripts_dir()
     unit = _unit_path()
     unit.parent.mkdir(parents=True, exist_ok=True)
@@ -1245,9 +1252,9 @@ def main(argv=None):
     if args.cmd == "check":
         return cmd_check()
     if args.cmd == "stop":
-        return cmd_stop()
+        return cw_store.cli_guard(cmd_stop)
     if args.cmd == "open":
-        return cmd_open(args.print_only)
+        return cw_store.cli_guard(cmd_open, args.print_only)
     parser.print_help()
     return 2
 

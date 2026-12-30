@@ -164,13 +164,16 @@ def gh_env(meta):
     both GH_TOKEN and GITHUB_TOKEN removed, so a shared daemon never posts under whichever
     identity its own cwd or an inherited token happens to pick (phase 3)."""
     env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    if cw_store.hosted():
+        env.update(cw_store.hardened_vars())
     return meta["repo"], env
 
 
 def _gh(meta, args, *, stdin=None, timeout=60):
-    repo, env = gh_env(meta)
+    """A GitHub read: the only gh runner that may carry a hosted PAT. Writes go through _notes."""
+    env = cw_store.read_env(meta.get("gh_repo"))
     try:
-        return subprocess.run(["gh", *args], cwd=repo, env=env, input=stdin,
+        return subprocess.run(["gh", *args], cwd=meta["repo"], env=env, input=stdin,
                                capture_output=True, text=True, timeout=timeout)
     except FileNotFoundError as e:
         raise cw_store.CWError("gh not found", remedy="install gh, then gh auth login") from e
@@ -180,6 +183,8 @@ def _gh(meta, args, *, stdin=None, timeout=60):
 
 def own_pr(meta):
     """True/False when the PR author is / is not the gh viewer; None when either lookup fails."""
+    if cw_store.hosted():
+        return None
     try:
         viewer = _gh(meta, ["api", "user"])
         author = _gh(meta, ["pr", "view", str(meta["pr"]), "--repo", meta["gh_repo"],
@@ -197,7 +202,7 @@ def agent_gh_token(meta):
     """Token of the gh account this repo resolves to, for an agent turn, else None. The turn runs
     in a worktree outside the repo, so a per-directory account choice misses it, and Full turns
     hide /run/user, so gh there cannot read its keyring."""
-    if not (meta or {}).get("repo"):
+    if not (meta or {}).get("repo") or cw_store.hosted():
         return None
     try:
         viewer = _gh(meta, ["api", "user"], timeout=20)

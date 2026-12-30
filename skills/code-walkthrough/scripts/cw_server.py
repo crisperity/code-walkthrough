@@ -11,7 +11,6 @@ Stdlib only. Binds 127.0.0.1 only; see references/live.md for the localhost guar
 import base64
 import contextlib
 import hashlib
-import http.cookies
 import hmac
 import json
 import os
@@ -32,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import cw_agent  # noqa: E402
 import cw_ask  # noqa: E402
+import cw_auth  # noqa: E402
 import cw_index  # noqa: E402
 import cw_llm  # noqa: E402
 import cw_repo  # noqa: E402
@@ -184,6 +184,8 @@ def _full_off(meta, d, config):
 
 
 def _agent_payload(meta, d):
+    if cw_store.hosted():
+        return None
     config = cw_store.load_config()
     refusal = _full_off(meta, d, config)
     full_off = None
@@ -201,14 +203,14 @@ def _agent_payload(meta, d):
                        "repo": cw_agent.repo_name(meta, d)}}
 
 
-def _live_payload(key, wid, meta, d, token, port):
+def _live_payload(key, wid, meta, d, token, url):
     drafts_doc = cw_store.read_json(d / "page-notes.json", default=None)
     drafts = drafts_doc.get("notes") if isinstance(drafts_doc, dict) else None
     sib = meta.get("sibling_of")
     sibling = None
     if sib:
         sibling = {
-            "parent_url": f"http://{HOST}:{port}/walkthrough/{sib['key']}/{sib['id']}/?k={token}",
+            "parent_url": url(f"/walkthrough/{sib['key']}/{sib['id']}/"),
             "title": sib.get("title"), "branch": sib.get("branch"), "sha": meta.get("head"),
             "task_id": sib.get("task_id"), "changed_files": sib.get("changed_files") or [],
             "prose_carried": bool(sib.get("prose_carried")),
@@ -254,7 +256,7 @@ def _tool_walkthrough_start(daemon, args):
         key, wid = meta["key"], meta["id"]
         if meta.get("status") == "building" and not daemon.is_running(d):
             daemon.start_run(key, wid, d)
-    url = f"http://{HOST}:{daemon.port}/walkthrough/{key}/{wid}/?k={daemon.token}"
+    url = daemon.url(f"/walkthrough/{key}/{wid}/")
     return {"id": wid, "key": key, "dir": str(d), "url": url, "reused": reused, "status": meta.get("status")}
 
 
@@ -328,7 +330,7 @@ def _tool_walkthrough_get(daemon, args):
     result = {
         "id": wid, "key": key, "status": meta.get("status"), "error": meta.get("error"),
         "remedy": meta.get("remedy"),
-        "url": f"http://{HOST}:{daemon.port}/walkthrough/{key}/{wid}/?k={daemon.token}",
+        "url": daemon.url(f"/walkthrough/{key}/{wid}/"),
     }
     analysis = cw_store.read_json(d / "analysis.json") or cw_store.read_json(d / "prose.json")
     if "meta" in parts:
@@ -598,11 +600,11 @@ def _tool_walkthrough_list(daemon, args):
         {
             "id": e["id"], "key": e["key"], "repo": e.get("repo"), "target": e.get("target"),
             "status": e.get("status"), "updated_at": e.get("updated_at"),
-            "url": f"http://{HOST}:{daemon.port}/walkthrough/{e['key']}/{e['id']}/?k={daemon.token}",
+            "url": daemon.url(f"/walkthrough/{e['key']}/{e['id']}/"),
         }
         for e in entries[:limit]
     ]
-    return {"walkthroughs": walkthroughs, "index": f"http://{HOST}:{daemon.port}/walkthrough?k={daemon.token}"}
+    return {"walkthroughs": walkthroughs, "index": daemon.url("/walkthrough")}
 
 
 _RPC_TOOLS = {
@@ -633,6 +635,11 @@ _RESOLVE_THREAD_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/resolve-thre
 _TRUST_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/trust$")
 _PUBLISH_ONE_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/publish-one$")
 _OID_RE = re.compile(r"^o-[0-9a-f]{8}$")
+
+# Keyed by method so the write routes can join as their own "POST"/"PUT" entries.
+_HOSTED = {"GET": re.compile("|".join([
+    r"/health", "|".join(re.escape(p) for p in _PWA_ASSETS), r"/auth/login", r"/auth/callback", r"/walkthrough/?",
+    r"/api/walkthroughs", _PAGE_RE.pattern, _EVENTS_RE.pattern]))}
 
 THREAD_TURN_CAP = 20
 TRIAGE_CAP = 30
@@ -680,8 +687,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _check_host(self):
         daemon = self.server.cw_daemon
-        host = self.headers.get("Host", "")
-        if host not in (f"127.0.0.1:{daemon.port}", f"localhost:{daemon.port}"):
+        allowed = ((daemon.hosted["netloc"],) if daemon.hosted
+                   else (f"127.0.0.1:{daemon.port}", f"localhost:{daemon.port}"))
+        if self.headers.get("Host", "") not in allowed:
             self._send_json(403, {"error": "forbidden"})
             return False
         return True
@@ -691,34 +699,57 @@ class _Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin is None:
             return True
-        if origin not in (f"http://127.0.0.1:{daemon.port}", f"http://localhost:{daemon.port}"):
+        allowed = ((daemon.hosted["public_url"],) if daemon.hosted
+                   else (f"http://127.0.0.1:{daemon.port}", f"http://localhost:{daemon.port}"))
+        if origin not in allowed:
             self._send_json(403, {"error": "forbidden"})
             return False
         return True
+
+    def _sid(self):
+        return cw_auth.cookie_value(self.headers.get("Cookie"), cw_auth.SESSION_COOKIE)
+
+    def _session(self):
+        return self.server.cw_daemon.sessions.get(self._sid())
+
+    def _expected_token(self):
+        """The X-CW-Token this request must send, which the page embeds: the master token on localhost,
+        the session's CSRF token hosted (None without a session)."""
+        daemon = self.server.cw_daemon
+        if not daemon.hosted:
+            return daemon.token
+        session = self._session()
+        return session.csrf if session else None
 
     def _check_token_header(self):
-        daemon = self.server.cw_daemon
-        token = self.headers.get("X-CW-Token", "")
-        if not hmac.compare_digest(token.encode(), daemon.token.encode()):
+        expected = self._expected_token()
+        if expected is None:
+            self._send_json(401, {"error": "sign in"})
+            return False
+        if not hmac.compare_digest(self.headers.get("X-CW-Token", "").encode(), expected.encode()):
             self._send_json(403, {"error": "forbidden"})
             return False
         return True
 
-    def _check_page_auth(self, qs, denied="forbidden"):
+    def _check_page_auth(self, qs, denied="forbidden", page=False):
         """GET auth: ?k= or the port-scoped cw_k_<port> session cookie. Returns (ok, set_cookie_headers); a valid ?k= asks
-        the caller to set the cookie. POSTs never use this."""
+        the caller to set the cookie. POSTs never use this. Hosted: only the session cookie counts; without it a
+        page (`page=True`) redirects to sign-in and everything else gets 401 JSON."""
+        if self.server.cw_daemon.hosted:
+            if self._session() is not None:
+                return True, []
+            if page:
+                self._send(302, "text/plain", b"", [("Location", "/auth/login?next=" + urllib.parse.quote(self.path, safe=""))])
+            else:
+                self._send_json(401, {"error": "sign in"})
+            return False, []
         token = self.server.cw_daemon.token.encode()
         name = f"cw_k_{self.server.cw_daemon.port}"
         k = (qs.get("k") or [""])[0]
         if hmac.compare_digest(k.encode(), token):
             return True, [("Set-Cookie", f"{name}={self.server.cw_daemon.token}; Path=/; HttpOnly; SameSite=Strict")]
-        jar = http.cookies.SimpleCookie()
-        try:
-            jar.load(self.headers.get("Cookie", ""))
-        except http.cookies.CookieError:
-            pass
-        morsel = jar.get(name)
-        if morsel is not None and hmac.compare_digest(morsel.value.encode(), token):
+        cookie = cw_auth.cookie_value(self.headers.get("Cookie"), name) or ""
+        if hmac.compare_digest(cookie.encode(), token):
             return True, []
         self._send_text(403, denied)
         return False, []
@@ -770,9 +801,21 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             daemon.exit_request()
 
+    def _hosted_denies(self, method, path):
+        rx = _HOSTED.get(method)
+        if self.server.cw_daemon.hosted and not (rx and rx.fullmatch(path)):
+            self._tracked(lambda: self._send_text(404, "not found"))
+            return True
+        return False
+
     def do_GET(self):
         parsed = urllib.parse.urlsplit(self.path)
         path, qs = parsed.path, urllib.parse.parse_qs(parsed.query)
+        if self._hosted_denies("GET", path):
+            return
+        auth = {"/auth/login": self._route_auth_login, "/auth/callback": self._route_auth_callback}
+        if self.server.cw_daemon.hosted and path in auth:
+            return self._tracked(lambda: auth[path](qs))
         if path == "/health":
             return self._tracked(self._route_health)
         if path in _PWA_ASSETS:
@@ -797,6 +840,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urllib.parse.urlsplit(self.path).path
+        if self._hosted_denies("PUT", path):
+            return
         m = _NOTES_RE.match(path)
         if m:
             return self._tracked(lambda: self._route_notes(m.group(1), m.group(2)))
@@ -804,6 +849,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
+        if self._hosted_denies("POST", path):
+            return
         if path == "/api/rpc":
             return self._tracked(self._route_rpc)
         if path == "/api/shutdown":
@@ -856,9 +903,31 @@ class _Handler(BaseHTTPRequestHandler):
             return self._tracked(lambda: self._route_resolve_thread(m.group(1), m.group(2)))
         self._tracked(lambda: self._send_text(404, "not found"))
 
-    def _route_health(self):
+    def _route_auth_login(self, qs):
         if not self._check_host():
             return
+        location, cookies = cw_auth.login_redirect(self.server.cw_daemon.hosted, (qs.get("next") or [""])[0])
+        self._send(302, "text/plain", b"", [("Location", location), *cookies])
+
+    def _route_auth_callback(self, qs):
+        if not self._check_host():
+            return
+        daemon = self.server.cw_daemon
+        try:
+            location, cookies = cw_auth.callback(daemon.hosted, daemon.sessions, qs, self.headers.get("Cookie"))
+        except cw_auth.AuthError as e:
+            self._send_text(403, str(e))
+            return
+        self._send(302, "text/plain", b"", [("Location", location), *cookies])
+
+    def _route_health(self):
+        daemon = self.server.cw_daemon
+        host = self.headers.get("Host", "")
+        loopback = (f"127.0.0.1:{daemon.port}", f"localhost:{daemon.port}")
+        if host not in (*loopback, *([daemon.hosted["netloc"]] if daemon.hosted else ())):
+            return self._send_json(403, {"error": "forbidden"})
+        if daemon.hosted:  # Host is client-controlled behind the proxy, so it can never unlock the detail form
+            return self._send_json(200, {"ok": True})
         self._send_json(200, {"protocol": cw_store.PROTOCOL, "pid": os.getpid(),
                               "code": cw_store.code_id(), "busy": self.server.cw_daemon.is_working()})
 
@@ -871,19 +940,21 @@ class _Handler(BaseHTTPRequestHandler):
     def _route_index(self, qs):
         if not self._check_host():
             return
-        ok, cookie = self._check_page_auth(qs, "forbidden: open the index with `cw_mcp.py open`, which opens a link with the access key")
+        ok, cookie = self._check_page_auth(qs, "forbidden: open the index with `cw_mcp.py open`, which opens a link with the access key", page=True)
         if not ok or not self._check_origin():
             return
-        config = cw_store.load_config()
-        agents = cw_llm.agents_payload(config, cw_llm.valid_agent((config.get("agent_rules") or {}).get("last")))
-        blob = json.dumps({"token": self.server.cw_daemon.token, "nav": None, "agents": agents}).replace("<", "\\u003c")
+        agents = None
+        if not self.server.cw_daemon.hosted:
+            config = cw_store.load_config()
+            agents = cw_llm.agents_payload(config, cw_llm.valid_agent((config.get("agent_rules") or {}).get("last")))
+        blob = json.dumps({"token": self._expected_token(), "nav": None, "agents": agents}).replace("<", "\\u003c")
         html = _INDEX_HTML.replace("</head>", f"<script>window.CW_LIVE={blob};</script></head>", 1)
         self._send_html(200, _splice_nav(html, index=True), cookie)
 
     def _route_page(self, key, wid, qs):
         if not self._check_host():
             return
-        ok, cookie = self._check_page_auth(qs)
+        ok, cookie = self._check_page_auth(qs, page=True)
         if not ok or not self._check_origin():
             return
         d = self._resolve_dir(key, wid, json_errors=False)
@@ -899,7 +970,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         daemon = self.server.cw_daemon
         meta = _refresh_stale_page(daemon, key, wid, d, meta, page_path)
-        live = _live_payload(key, wid, meta, d, daemon.token, daemon.port)
+        live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url)
         live["nav"] = cw_index.page_nav(cw_index.scan(threads=False), key, wid)
         blob = json.dumps(live, ensure_ascii=True).replace("<", "\\u003c")
         html = page_path.read_text()
@@ -916,10 +987,11 @@ class _Handler(BaseHTTPRequestHandler):
         if d is None:
             return
         daemon = self.server.cw_daemon
+        sid = self._sid()
         q = daemon.hub.register(key, wid)
         try:
             meta = cw_store.read_meta(d) or {}
-            live = _live_payload(key, wid, meta, d, daemon.token, daemon.port)
+            live = _live_payload(key, wid, meta, d, self._expected_token(), daemon.url)
             snapshot = _snapshot_payload(live)
             snapshot["turns"] = daemon.inflight(key, wid)
 
@@ -938,6 +1010,9 @@ class _Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     pass
                 if time.monotonic() - last_beat >= daemon.beat_s:
+                    if daemon.hosted and daemon.sessions.get(sid) is None:
+                        self.close_connection = True  # no Content-Length: only closing tells EventSource
+                        return
                     self.wfile.write(b": beat\n\n")
                     self.wfile.flush()
                     last_beat = time.monotonic()
@@ -2136,7 +2211,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._check_host():
             return False
         header = self.headers.get("X-CW-Token", "")
-        if not (header and hmac.compare_digest(header.encode(), self.server.cw_daemon.token.encode())):
+        if self.server.cw_daemon.hosted or not (header and hmac.compare_digest(header.encode(), self.server.cw_daemon.token.encode())):
             if not self._check_page_auth(qs)[0]:
                 return False
         return self._check_origin()
@@ -2260,6 +2335,8 @@ class Daemon:
         self.token = cw_store.load_or_create_token()
         self.hub = _Hub()
         self.port = None
+        self.hosted = None
+        self.sessions = cw_auth.Sessions()
 
         self._server = None
         self._serve_thread = None
@@ -2282,21 +2359,33 @@ class Daemon:
         self._turns = {}
         self._resolving = set()
 
+    def url(self, path):
+        """The link to hand out for `path`: public and token-free hosted, `?k=` on localhost."""
+        if self.hosted:
+            return self.hosted["public_url"] + path
+        return f"http://{HOST}:{self.port}{path}?k={self.token}"
+
     def start(self):
+        self.hosted = cw_store.hosted()
+        if self.hosted:
+            cw_store.harden_env()
         old = cw_store.read_json(cw_store.server_json_path())
         prev_port = old.get("port") if isinstance(old, dict) else None
         server = None
         if self.write_server_json:
             configured = cw_store.load_config().get("port")
-            candidates = (configured, prev_port)
+            candidates = (configured,) if self.hosted else (configured, prev_port)
             for port in dict.fromkeys(
-                p for p in candidates if isinstance(p, int) and not isinstance(p, bool) and 0 < p < 65536
+                p for p in candidates if cw_store.valid_port(p)
             ):
                 try:
                     server = ThreadingHTTPServer((HOST, port), _Handler)
                     break
                 except OSError as exc:
                     print(f"port {port} unavailable: {exc}", file=sys.stderr, flush=True)
+        if server is None and self.write_server_json and self.hosted:
+            raise cw_store.CWError(f"hosted port {configured} unavailable",
+                                   remedy="free the port or change `port` in config.json; hosted mode has no fallback")
         if server is None:
             server = ThreadingHTTPServer((HOST, 0), _Handler)
             if self.write_server_json:
@@ -2309,7 +2398,7 @@ class Daemon:
         if self.write_server_json:
             cw_store.write_json(
                 cw_store.server_json_path(),
-                {"pid": os.getpid(), "port": self.port, "token": self.token,
+                {"pid": os.getpid(), "port": self.port, **({"hosted": True} if self.hosted else {"token": self.token}),
                  "protocol": cw_store.PROTOCOL, "code": cw_store.code_id(), "started_at": cw_store.now_iso()},
                 mode=0o600,
             )
@@ -2317,7 +2406,7 @@ class Daemon:
         self._serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._serve_thread.start()
 
-        if self.idle_s is not None:
+        if self.idle_s is not None and not self.hosted:
             self._watchdog = threading.Thread(target=self._watch_idle, daemon=True)
             self._watchdog.start()
         return self
@@ -2777,6 +2866,10 @@ def _prune():
 
 
 def serve():
+    return cw_store.cli_guard(_serve)
+
+
+def _serve():
     lock = cw_store.acquire_daemon_lock()
     if lock is None:
         return 0

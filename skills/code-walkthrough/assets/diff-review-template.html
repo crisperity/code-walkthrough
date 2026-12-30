@@ -7211,6 +7211,11 @@ armCtxHint();
     }catch(e){}
 
     const es=new EventSource(LIVE.api+'/events?k='+encodeURIComponent(LIVE.token));
+    // A hosted session that expired closes the stream and the reconnect gets a 401, which EventSource
+    // answers by stopping for good. One probe lets the fetch wrapper in cw-nav see that 401 and reload.
+    let probed=false;
+    es.onopen=()=>{ probed=false; };
+    es.onerror=()=>{ if(probed) return; probed=true; fetch('/api/walkthroughs').catch(()=>{}); };
     es.addEventListener('snapshot',e=>{
       const data=JSON.parse(e.data);
       liveStatus=data.status; liveError=data.error; liveRemedy=data.remedy;
