@@ -915,3 +915,34 @@ def test_localhost_run_teardown_does_not_take_start_lock():
                 assert wait_for(lambda: not daemon.is_running(d))
         finally:
             cw_server.runner = old
+
+
+def test_metrics_needs_the_token_and_reports_lifetime_counters(monkeypatch):
+    monkeypatch.delenv("CW_METRICS_TOKEN", raising=False)
+    auth = {"Authorization": "Bearer m-token"}
+    with hosted_daemon(monkeypatch) as (home, daemon, _gh):
+        d, meta = _make_walkthrough(home, status="done", page="final")
+        cw_store.write_json(d / "meta.json", {**meta, "gh_repo": 'o/r"\\\n', "pr": 7, "lifetime": {
+            "input": 11, "output": 5, "cache_read": 3, "cache_write": 2, "cost_usd": 0.25,
+            "builds": {"full": 2, "incremental": 4}}})
+        assert call(daemon, "GET", "/metrics", headers=auth).status == 404
+        monkeypatch.setenv("CW_METRICS_TOKEN", "m-token")
+        assert call(daemon, "GET", "/metrics").status == 401
+        assert call(daemon, "GET", "/metrics", headers={"Authorization": "Bearer nope"}).status == 401
+        resp = call(daemon, "GET", "/metrics", host="cw.internal:8080", headers=auth)
+        assert resp.status == 200
+        assert header(resp, "Content-Type") == "text/plain; version=0.0.4; charset=utf-8"
+        lines = resp.body.decode().splitlines()
+        labels = f'repo="o/r\\"\\\\\\n",pr="7",walkthrough="{KEY}/{WID}"'
+        assert "# TYPE cw_cost_usd_total counter" in lines
+        assert f"cw_cost_usd_total{{{labels}}} 0.25" in lines
+        for kind, n in (("input", 11), ("output", 5), ("cache_read", 3), ("cache_write", 2)):
+            assert f'cw_tokens_total{{{labels},type="{kind}"}} {n}' in lines
+        for kind, n in (("full", 2), ("incremental", 4)):
+            assert f'cw_builds_total{{{labels},kind="{kind}"}} {n}' in lines
+
+
+def test_metrics_is_hosted_only(monkeypatch):
+    monkeypatch.setenv("CW_METRICS_TOKEN", "m-token")
+    with cw_testlib.temp_home(), cw_testlib.running_daemon() as daemon:
+        assert cw_testlib.request(daemon, "GET", "/metrics", headers={"Authorization": "Bearer m-token"})[0] == 404

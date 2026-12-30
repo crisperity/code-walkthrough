@@ -858,6 +858,18 @@ def test_claude_followup_resumes_and_failed_resume_reseeds():
         assert record["usage"]["prompt_tokens"] == 20
 
 
+def test_a_resumed_turn_books_only_what_the_session_total_grew_by():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
+        d = _claude_done(home)
+        script = {"sonnet": [cw_testlib.claude_stream_entry([text], session_id="s-1", cost=cost)
+                             for text, cost in (("one", 0.5), ("two", 0.75), ("three", 0.25))]}
+        with cw_testlib.fake_claude(tmp, script):
+            first, _ = _cturn(d, "q1", "first?")
+            second, _ = _cturn(d, "q2", "second?", thread_id="q1")
+            third, _ = _cturn(d, "q3", "third?", thread_id="q1")
+        assert [r["usage"]["cost_usd"] for r in (first, second, third)] == [0.5, 0.25, 0.0]
+
+
 def test_claude_aborts_fast_when_outcome_server_missing():
     with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
         d = _claude_done(home)

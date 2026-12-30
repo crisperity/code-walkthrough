@@ -27,3 +27,5 @@ under `analysers.<script>` (`complexity.py`, `symdelta.py` and `links.py`) repor
 on a miss, run it as normal and also copy the fresh output to `cache_path`, so the next run gets
 the hit. `dirty: true` means HEAD moved since `--prior-state` was built, the usual reason to skip
 this step and regenerate from scratch instead.
+
+Live-mode daemon rebuilds do not use this plan: they match hunks on content only (`live.md`, "Rebuilds").

@@ -530,7 +530,10 @@ while isinstance(entry, dict) and "_cw_delay" in entry:
     time.sleep(entry["_cw_delay"])
     entry = entry["_cw_entry"]
 
+system_file = next((a.split("=", 1)[1] for a in argv if a.startswith("--system-prompt-file=")), None)
+
 _END = {"event": "end", "pid": os.getpid(), "pgid": os.getpgrp(), "argv": argv,
+        "system_file_text": Path(system_file).read_text() if system_file else None,
         "cwd": os.getcwd(), "stdin": stdin_data, "model": model, "start": start}
 stderr = entry.get("stderr", "")
 
@@ -723,7 +726,7 @@ def claude_delayed(seconds, entry, *, spawn_child=False):
 
 
 def claude_stream_entry(chunks, *, session_id="s-1", result=None, usage=None, mcp_calls=(),
-                        delay=0, init_cw=True, writes=None, denials=()):
+                        delay=0, init_cw=True, writes=None, denials=(), cost=None):
     """A stream-json entry: init, per-chunk text deltas (`delay` seconds apart), the assistant
     message, then the result. mcp_calls[i]["at"] indexes the returned `stream` list (init is 0,
     _sleep items count). `writes` ({relative path: content}) land in the fake's cwd at start;
@@ -747,6 +750,8 @@ def claude_stream_entry(chunks, *, session_id="s-1", result=None, usage=None, mc
                    "permission_denials": list(denials),
                    "usage": usage or {"input_tokens": 10, "output_tokens": 5,
                                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}})
+    if cost is not None:
+        stream[-1]["total_cost_usd"] = cost
     return {"stream": stream, "exit": 0, "stderr": "", "mcp_calls": list(mcp_calls), "writes": writes or {}}
 
 

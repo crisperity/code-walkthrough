@@ -375,3 +375,23 @@ def test_dirty_follows_a_linked_worktrees_commondir_to_the_common_repos_refs():
 
         assert regen.dirty(str(head_file), "abc123") is False
         assert regen.dirty(str(head_file), "def456") is True
+
+
+def test_content_only_records_match_across_blobs_and_moved_lines():
+    old = _diff("f.py", INDEX, "@@ -10,3 +10,4 @@", BODY) + _diff("g.py", INDEX, "@@ -1,1 +1,2 @@", BODY)
+    moved = (_diff("f.py", "index ccc3333..ddd4444 100644", "@@ -20,3 +20,4 @@", BODY)
+             + _diff("g.py", None, "@@ -1,1 +1,2 @@", BODY))
+    a, b = regen.hunk_records(old, content_only=True), regen.hunk_records(moved, content_only=True)
+    assert [r["hash"] for r in a] == [r["hash"] for r in b]
+    assert not any(r["always_stale"] for r in b)
+    assert [r["hash"] for r in regen.hunk_records(old)] != [r["hash"] for r in regen.hunk_records(moved)]
+    assert regen.hunk_records(moved)[1]["always_stale"]
+
+
+def test_content_only_duplicate_hunks_carry_one_for_one():
+    one = _diff("f.py", INDEX, "@@ -10,3 +10,4 @@", BODY)
+    two = one + "@@ -30,3 +31,4 @@\n" + "\n".join(BODY) + "\n"
+    prior = [{"path": r["path"], "hash": r["hash"], "note": "n"} for r in regen.hunk_records(one, content_only=True)]
+    cur = regen.hunk_records(two, content_only=True)
+    plan = regen.plan_hunks(cur, prior)
+    assert [plan[r["id"]]["carry"] for r in cur] == [True, False]

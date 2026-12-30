@@ -73,19 +73,20 @@ def hunk_hash(hunk, blob):
     return hashlib.sha256(f"{body}\n{blob or ''}".encode()).hexdigest()[:16]
 
 
-def hunk_records(diff_text):
-    """[{"id", "path", "prefix", "hash", "always_stale"}], one per hunk, in diff order."""
+def hunk_records(diff_text, content_only=False):
+    """[{"id", "path", "prefix", "hash", "always_stale"}], one per hunk, in diff order.
+    content_only leaves the blob out, so a hunk matches on its lines alone (daemon rebuilds)."""
     order, files = parse_hunks(diff_text)
     records = []
     for path in order:
-        blob = files[path]["blob"]
+        blob = "" if content_only else files[path]["blob"]
         for hunk in files[path]["hunks"]:
             records.append({
                 "id": hunk_id(path, hunk["prefix"]),
                 "path": path,
                 "prefix": hunk["prefix"],
                 "hash": hunk_hash(hunk, blob),
-                "always_stale": not blob,
+                "always_stale": not (blob or content_only),
             })
     return records
 

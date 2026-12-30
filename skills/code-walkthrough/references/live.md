@@ -9,11 +9,13 @@ worker conversations are no longer this agent's own subagent spawns: every diff 
 prompt and every file a worker reads goes to whichever model backend `config.json` points at. A
 `claude-code` role runs `claude -p` under the same account and routing your own Claude Code uses,
 whether that's a subscription, an API key, or a gateway set in `settings.json`'s `env`, and counts
-against that; the page's status dot (tooltip, click for the full line) shows its tokens only, with no `cost_usd`. An `openai` role instead
+against that; the page's status dot (tooltip, click for the full line) shows its tokens and the `cost_usd` the CLI reports for them. An `openai` role instead
 bills per token against that profile's own API key: only an Ollama or vLLM instance on the same
 machine keeps that traffic local, a proxy, OpenRouter or any hosted API sees it the same as any
 other client. `walkthrough_get`'s `usage` and the page's status line show the running total either way,
-with a `cost_usd` once an openai profile carries `price_per_mtok`.
+with a `cost_usd` once the calls come from claude-code or an openai profile carries `price_per_mtok`
+(a configured price wins). The CLI's cost figure for a resumed thread session is cumulative, so a
+resumed turn on claude-code adds only the growth since the session's last turn. `usage` restarts on every rebuild.
 
 ## Setup
 
@@ -55,6 +57,9 @@ and `price_per_mtok` apply to the openai kind only. `roles.escalate` is optional
 `roles.prose`; it is the fresh retry a batch gets after failing its fragment gate twice.
 `roles.visuals` is optional and falls back to `roles.prose`, so a stronger model can be mapped to the
 pictures alone; its usage is booked under the "visuals" role.
+`roles.glossary` is optional and falls back to `roles.prose`, with the model set to `haiku` when that
+is a claude-code profile; an explicit `roles.glossary` wins (use it if your gateway has no `haiku`
+alias). Its usage is booked under the "glossary" role.
 `roles.thread` is the optional role for thread turns and falls back to `roles.ask` when unset; its
 usage is booked under the "thread" role. `small_diff_lines` and `batch_max_lines` mirror the fan-out thresholds in `static.md` step 2 and
 step 2a. An openai profile may also carry `price_per_mtok: {"input": x, "output": y}`, which is what
@@ -122,7 +127,8 @@ holds copies of `analysis.json` and `raw.diff` the agent may read.
 
 Step `visuals` runs after the analysis and the background steps, authors the PR picture and one
 picture per group into `visuals.json`, and never fails the run: on error the step is marked
-`failed` and the page has no pictures. It skips when `visuals.json` already exists.
+`failed` and the page has no pictures. It skips when `visuals.json` already exists. All picture calls
+send the same system text and tools, and the first runs alone so the others can reuse its prompt cache.
 Step `glossary` runs in parallel with `visuals`, picks up to 12 terms of the page text into
 `glossary.json` (hover definitions on every prose block, merged with a reply's own terms) and is
 failure-isolated the same way.
@@ -131,6 +137,16 @@ rebuilds the page. What a picture may contain: `references/graphs.md`.
 
 When the code index returns no language, the same step also asks the model for the call edges of
 the diff and writes them to `symdelta.model.json`; see `references/graphs.md`.
+
+## Rebuilds
+
+A rebuild of the same walkthrough is incremental: it starts from the last build that succeeded, sends
+a model only the hunks whose content changed (moved lines do not count, changed context lines do),
+updates the prose with a short request, and keeps the pictures and glossary it still can. It is a
+full build when there is no earlier successful build (including the first rebuild after upgrading to
+1.10.0), `explain` or `paths` differ, more than half of the hunks are new, or `fresh` is set. A
+changed prompt, model or hosted instruction redoes only that step. Kept overview and concept pictures
+can lag behind the code while the file groups stay the same; `fresh` redraws them.
 
 ## Page details
 

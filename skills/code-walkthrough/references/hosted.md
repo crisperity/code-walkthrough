@@ -54,8 +54,9 @@ To give the agents your own instructions, add the optional `instructions` object
 `*` applies to every repo and `owner/name` (any case) to that repo; when both match, `*` comes first.
 The text is appended to the system prompt of every model call that writes what reviewers read: build
 analysis, prose, visuals, glossary, PR thread resolutions, Ask and comment threads. It is read only
-from this file, at daemon start, so restart after editing. A rebuild keeps notes, prose and
-resolutions it carries over from earlier builds as they were written.
+from this file, at daemon start, so restart after editing. A rebuild redoes the notes, prose,
+pictures and glossary whose instructions changed; PR thread resolutions carried over from earlier
+builds stay as they were written.
 
 Also set `CW_HOSTED=1` in the daemon's environment, for example in `<home>/env`, which the user
 service loads. With that marker set, a missing or broken `hosted` block stops the daemon instead of
@@ -205,6 +206,32 @@ token, one `GET /repos/<owner>/<name>`, cached for 5 minutes per reviewer and re
 notes), `page-notes.json` and `claude/` (their thread sessions). The shared `state.json` holds
 posted and GitHub notes. A rebuild re-anchors every reviewer's drafts to the new diff. Browser
 `localStorage` keys include the user id.
+
+## Metrics
+
+Set `CW_METRICS_TOKEN` in the daemon's environment and restart. `GET /metrics` then answers in the
+Prometheus text format to `Authorization: Bearer <token>`, and 404 while the variable is unset.
+
+```yaml
+scrape_configs:
+  - job_name: code-walkthrough
+    scheme: https
+    authorization: {credentials_file: /etc/prometheus/cw-metrics-token}
+    static_configs: [{targets: ["<host of public_url>"]}]
+```
+
+Counters, each labelled `repo`, `pr` (empty without a PR) and `walkthrough`:
+
+- `cw_cost_usd_total`
+- `cw_tokens_total`, `type="input|output|cache_read|cache_write"`
+- `cw_builds_total`, `kind="full|incremental"`
+
+Two walkthroughs can share a PR, so aggregate with `sum by (repo, pr)`. Limits:
+
+- Counters start at the upgrade to 1.10.0.
+- A walkthrough's series disappear when it is pruned (30 days by default).
+- `increase()` misses spend from before the first scrape of a new PR.
+- An openai profile without `price_per_mtok` reports tokens but no cost.
 
 ## Thread isolation
 
