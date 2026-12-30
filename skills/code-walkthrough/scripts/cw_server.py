@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import cw_agent  # noqa: E402
 import cw_ask  # noqa: E402
 import cw_auth  # noqa: E402
+import cw_ci  # noqa: E402
 import cw_index  # noqa: E402
 import cw_llm  # noqa: E402
 import cw_repo  # noqa: E402
@@ -239,7 +240,10 @@ def _first_unreported_remedy(meta):
     return None
 
 
-def _tool_walkthrough_start(daemon, args):
+def _tool_walkthrough_start(daemon, args, ci=None):
+    """`ci` is (gh_repo, pr, time the PR head was read): such a start never rebuilds over a running
+    or newer build of another head, it notes one follow-up instead (see Daemon.start_run). A request that
+    looks stale is never dropped: it is verified against the real PR head (see Daemon._ci_follow_up)."""
     @contextlib.contextmanager
     def edit_guard(d):
         lock = daemon.edit_lock(d)
@@ -251,13 +255,49 @@ def _tool_walkthrough_start(daemon, args):
         finally:
             lock.release()
 
+    verify = False
+
+    def busy(d):
+        nonlocal verify
+        if daemon.is_running(d):
+            return True
+        verify = bool(ci) and _ci_stale(daemon, d, ci, args["head"])
+        return verify
+
     with START_LOCK:
-        d, meta, reused = _runner().prepare_walkthrough(args, is_running=daemon.is_running, edit_guard=edit_guard)
+        d, meta, reused = _runner().prepare_walkthrough(args, is_running=busy, edit_guard=edit_guard)
         key, wid = meta["key"], meta["id"]
-        if meta.get("status") == "building" and not daemon.is_running(d):
+        if ci:
+            daemon._ci_seen[str(d)] = max(daemon._ci_seen.get(str(d), 0), ci[2])
+        if ci and daemon.is_running(d) and meta.get("head") != args["head"]:
+            daemon._ci_next[str(d)] = ci[:2]
+        elif meta.get("status") == "building" and not daemon.is_running(d):
             daemon.start_run(key, wid, d)
+        queued = verify or str(d) in daemon._ci_next
+    if verify:
+        daemon._ci_verify(d, *ci[:2])
     url = daemon.url(f"/walkthrough/{key}/{wid}/")
-    return {"id": wid, "key": key, "dir": str(d), "url": url, "reused": reused, "status": meta.get("status")}
+    res = {"id": wid, "key": key, "dir": str(d), "url": url, "reused": reused, "status": meta.get("status")}
+    if ci:
+        res["queued"] = queued
+    return res
+
+
+def _ci_args(repo, pr):
+    """start_args for a PR by owner/name: the head is the exact headRefOid, read with the bot PAT."""
+    return cw_index.start_args(cw_index.parse_target(f"https://github.com/{repo}/pull/{pr}"), repo, clone=True)
+
+
+def _ci_payload(daemon, key, wid, d, meta=None):
+    meta = meta if meta is not None else cw_store.read_meta(d) or {}
+    return {"url": daemon.url(f"/walkthrough/{key}/{wid}/"), "status": meta.get("status"),
+            "head_sha": meta.get("head"), "queued": str(d) in daemon._ci_next}
+
+
+def _ci_stale(daemon, d, ci, head):
+    """True when a CI request that read the PR head later than this one already reached d and d holds
+    another head. The newest request is never stale: it builds, or notes a follow-up while another head runs."""
+    return ci[2] < daemon._ci_seen.get(str(d), 0) and (cw_store.read_meta(d) or {}).get("head") != head
 
 
 def start_sibling(daemon, key, wid, meta, oid, sha, task_id, branch, title):
@@ -635,11 +675,14 @@ _RESOLVE_THREAD_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/resolve-thre
 _TRUST_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/trust$")
 _PUBLISH_ONE_RE = re.compile(r"^/api/walkthrough/([^/]+)/([^/]+)/publish-one$")
 _OID_RE = re.compile(r"^o-[0-9a-f]{8}$")
+_CI_BUILD = "/api/ci/build"
+_CI_STATUS_RE = re.compile(r"^/api/ci/build/([^/]+)/([^/]+)$")
 
 # Keyed by method so the write routes can join as their own "POST"/"PUT" entries.
 _HOSTED = {"GET": re.compile("|".join([
     r"/health", "|".join(re.escape(p) for p in _PWA_ASSETS), r"/auth/login", r"/auth/callback", r"/walkthrough/?",
-    r"/api/walkthroughs", _PAGE_RE.pattern, _EVENTS_RE.pattern]))}
+    r"/api/walkthroughs", _PAGE_RE.pattern, _EVENTS_RE.pattern, _CI_STATUS_RE.pattern])),
+    "POST": re.compile(re.escape(_CI_BUILD))}
 
 THREAD_TURN_CAP = 20
 TRIAGE_CAP = 30
@@ -676,8 +719,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _send_json(self, status, obj):
-        self._send(status, "application/json", json.dumps(obj).encode())
+    def _send_json(self, status, obj, extra_headers=()):
+        self._send(status, "application/json", json.dumps(obj).encode(), extra_headers)
 
     def _send_text(self, status, text_):
         self._send(status, "text/plain; charset=utf-8", text_.encode())
@@ -758,8 +801,9 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0) or 0)
         if length > MAX_BODY:
             # ponytail: drain capped at 4x MAX_BODY; a Content-Length far beyond that can
-            # still race a close against the client's write. Routes here require a valid
-            # token, so raise the cap if an authenticated client ever needs it.
+            # still race a close against the client's write. Most routes check the token before
+            # reading; /api/ci/build reads first (the owner comes from the body), so the cap
+            # applies to unauthenticated callers too.
             self._drain(min(length, MAX_BODY * 4))
             self.close_connection = True
             self._send_json(413, {"error": "payload too large"})
@@ -818,6 +862,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._tracked(lambda: auth[path](qs))
         if path == "/health":
             return self._tracked(self._route_health)
+        m = _CI_STATUS_RE.match(path)
+        if m and self.server.cw_daemon.hosted:
+            return self._tracked(lambda: self._route_ci_status(m.group(1), m.group(2)))
         if path in _PWA_ASSETS:
             return self._tracked(lambda: self._route_pwa_asset(path))
         if path in ("/walkthrough", "/walkthrough/"):
@@ -851,6 +898,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if self._hosted_denies("POST", path):
             return
+        if path == _CI_BUILD and self.server.cw_daemon.hosted:
+            return self._tracked(self._route_ci_build)
         if path == "/api/rpc":
             return self._tracked(self._route_rpc)
         if path == "/api/shutdown":
@@ -2274,6 +2323,60 @@ class _Handler(BaseHTTPRequestHandler):
         except cw_store.CWError as e:
             self._send_json(200, {"ok": False, "error": str(e), "remedy": e.remedy})
 
+    def _ci_error(self, status, error, remedy, extra_headers=(), **more):
+        self._send_json(status, {"error": error, "remedy": remedy, **more}, extra_headers)
+
+    def _route_ci_build(self):
+        """CI asks for a build: Bearer secret, not session or CSRF. Checks in order: body, secret,
+        allowlist, rate limit, then the PR head."""
+        daemon = self.server.cw_daemon
+        if not self._check_host() or not self._check_origin():
+            return
+        raw, too_big = self._read_body()
+        if too_big:
+            return
+        try:
+            repo, pr, sha = cw_ci.parse_body(raw)
+        except ValueError as e:
+            return self._ci_error(400, str(e), cw_ci.BODY_REMEDY)
+        if not cw_ci.authorized(self.headers.get("Authorization"), daemon.hosted, repo.split("/")[0]):
+            return self._ci_error(401, "unauthorized", "send the CI secret as Authorization: Bearer <secret>")
+        if cw_agent.trusted_by({"gh_repo": repo}, cw_store.load_config()) is None:
+            return self._ci_error(403, f"{repo} is not trusted", "add it to trust.repos or trust.orgs in config.json")
+        retry = daemon.ci_limit.take(repo)
+        if retry:
+            return self._ci_error(429, "too many builds for this repo", f"retry in {retry} s",
+                                  [("Retry-After", str(retry))])
+        try:
+            checked = time.monotonic()
+            args = _ci_args(repo, pr)
+            if args["head"] != sha:
+                return self._ci_error(409, "the PR head moved", "re-run CI at the current head", head_sha=args["head"])
+            res = _tool_walkthrough_start(daemon, args, ci=(repo, pr, checked))
+        except cw_store.CWError as e:
+            return self._ci_error(502, str(e), e.remedy)
+        body = {**_ci_payload(daemon, res["key"], res["id"], Path(res["dir"])), "key": res["key"], "id": res["id"],
+                "queued": res["queued"]}
+        if res["queued"]:
+            body["status"] = "queued"
+        self._send_json(202, body)
+
+    def _route_ci_status(self, key, wid):
+        daemon = self.server.cw_daemon
+        if not self._check_host():
+            return
+        try:
+            d = cw_store.walkthrough_dir(key, wid)
+        except ValueError:
+            d = None
+        meta = (cw_store.read_meta(d) if d else None) or {}
+        owner = (meta.get("gh_repo") or "").split("/")[0] or None
+        if not cw_ci.authorized(self.headers.get("Authorization"), daemon.hosted, owner):
+            return self._ci_error(401, "unauthorized", "send the CI secret as Authorization: Bearer <secret>")
+        if not owner:
+            return self._ci_error(404, "not found", "start a build with POST /api/ci/build")
+        self._send_json(200, _ci_payload(daemon, key, wid, d, meta))
+
     def _route_setups(self):
         """Names, hides or adds Claude Code installs: {setups: {dir: {name, hidden}}, add: dir, seen: bool}."""
         if not self._check_host() or not self._check_token_header() or not self._check_origin():
@@ -2348,6 +2451,10 @@ class Daemon:
         self._run_threads = set()
         self._run_threads_lock = threading.Lock()
         self._idle_since = None
+        self._ci_next = {}
+        self._ci_seen = {}
+        self._ci_retry_delays = (30, 60)
+        self.ci_limit = cw_ci.RateLimiter()
 
         self._asks = 0
         self._ask_locks = {}
@@ -2468,6 +2575,8 @@ class Daemon:
 
     def maybe_link_ticket(self, key, wid, d):
         """After a build: fetch a detected ticket on the user's agent, once, when Full may run here."""
+        if self.hosted:
+            return None
         meta = cw_store.read_meta(d) or {}
         hint = meta.get("ticket_hint") or {}
         if (meta.get("status") != "done" or not hint.get("key") or hint.get("run") or meta.get("explain")
@@ -2496,10 +2605,50 @@ class Daemon:
                 self.hub.emit(key, wid, "step", {"name": "run", "status": "failed", "error": str(e),
                                                   "remedy": remedy, "batches": None})
             finally:
-                with self._run_threads_lock:
-                    self._run_threads.discard(str(d))
+                note = self._release_run(d)
+                if note:
+                    self._ci_follow_up(d, *note)
 
         threading.Thread(target=_target, daemon=True).start()
+
+    def _release_run(self, d):
+        """Marks d no longer running. -> the CI follow-up owed for d, if any. Hosted pops the note and
+        discards d in one START_LOCK region, so a start cannot see d idle and miss the note."""
+        if not self.hosted:
+            with self._run_threads_lock:
+                self._run_threads.discard(str(d))
+            return None
+        with START_LOCK:
+            note = self._ci_next.pop(str(d), None)
+            with self._run_threads_lock:
+                self._run_threads.discard(str(d))
+        return note
+
+    def _ci_verify(self, d, gh_repo, pr):
+        """Re-reads the PR head for a request that looked stale, in a thread: the caller waits on nothing."""
+        threading.Thread(target=self._ci_follow_up, args=(d, gh_repo, pr), daemon=True).start()
+
+    def _ci_follow_up(self, d, gh_repo, pr):
+        """Builds the PR's current head once, unless it is already built. Runs without START_LOCK
+        (_tool_walkthrough_start takes it). Up to 3 attempts, backing off by _ci_retry_delays, so a
+        transient GitHub error does not lose the newest head; the last failure goes to stderr."""
+        err = None
+        for delay in (0, *self._ci_retry_delays):
+            if self._stopped.wait(delay):
+                return
+            try:
+                if cw_agent.trusted_by({"gh_repo": gh_repo}, cw_store.load_config()) is None:
+                    return
+                checked = time.monotonic()
+                args = _ci_args(gh_repo, pr)
+                meta = cw_store.read_meta(d) or {}
+                if meta.get("head") == args["head"] and meta.get("status") == "done":
+                    return
+                _tool_walkthrough_start(self, args, ci=(gh_repo, pr, checked))
+                return
+            except Exception as e:
+                err = e
+        print(f"ci follow-up for {gh_repo}#{pr} not started: {err}", file=sys.stderr)
 
     def start_resolve_thread(self, key, wid, d, thread_id, render):
         """-> (status, resolution): "done" with the applied resolution when it already exists,

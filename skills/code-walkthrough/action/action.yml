@@ -1,0 +1,55 @@
+name: Code walkthrough
+description: Build a code walkthrough for a pull request on a hosted code-walkthrough server and link it in a sticky PR comment.
+inputs:
+  server-url:
+    description: Base URL of the hosted code-walkthrough server.
+    required: true
+  secret:
+    description: CI secret the server expects as a Bearer token.
+    required: true
+  repo:
+    description: owner/name of the repository.
+    default: ${{ github.repository }}
+  pr:
+    description: Pull request number.
+    default: ${{ github.event.pull_request.number }}
+  head-sha:
+    description: Head commit of the pull request.
+    default: ${{ github.event.pull_request.head.sha }}
+  wait:
+    description: Wait for the build and comment when it is ready.
+    default: "false"
+  wait-minutes:
+    description: How long to wait before commenting with the current status.
+    default: "20"
+  comment:
+    description: Post the sticky PR comment (uses github.token, needs pull-requests write).
+    default: "true"
+outputs:
+  url:
+    description: Walkthrough URL.
+    value: ${{ steps.cw.outputs.url }}
+  status:
+    description: Final status (done, building, queued, timeout, failed, interrupted, stale, superseded).
+    value: ${{ steps.cw.outputs.status }}
+  head-sha:
+    description: Commit the walkthrough was requested for.
+    value: ${{ steps.cw.outputs.head-sha }}
+runs:
+  using: composite
+  steps:
+    - id: cw
+      shell: bash
+      env:
+        CW_SERVER: ${{ inputs.server-url }}
+        CW_SECRET: ${{ inputs.secret }}
+        CW_REPO: ${{ inputs.repo }}
+        CW_PR: ${{ inputs.pr }}
+        CW_HEAD_SHA: ${{ inputs.head-sha }}
+        CW_WAIT: ${{ inputs.wait }}
+        CW_WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        CW_COMMENT: ${{ inputs.comment }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        echo "::add-mask::$CW_SECRET"
+        python3 "$GITHUB_ACTION_PATH/cw_action.py"
