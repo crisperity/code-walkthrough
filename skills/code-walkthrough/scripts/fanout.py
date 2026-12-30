@@ -36,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from validate_analysis import (  # noqa: E402  shares the path-resolution rules
     DIFF_GIT,
+    HUNK_PREFIX,
     parse_diff,
     parse_hunks,
 )
@@ -101,6 +102,19 @@ def stub_chunk(chunk):
             out.append(line)
     flush()
     return "".join(out)
+
+
+def trim_diff(text, keep):
+    """The diff cut down to keep = {path: hunk header prefixes}."""
+    parts = []
+    for path, chunk in split_chunks(text):
+        if path not in keep:
+            continue
+        head, *hunks = re.split(r"(?m)^(?=@@ )", chunk)
+        wanted = (h for h in hunks
+                  if (m := HUNK_PREFIX.match(h.split("\n", 1)[0].strip())) and m.group(1) in keep[path])
+        parts.append(head + "".join(wanted))
+    return "".join(parts)
 
 
 def stub_diff(text, extra=()):

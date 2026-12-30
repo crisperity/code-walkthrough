@@ -300,10 +300,14 @@ def _classify_claude_error(parsed, stderr, profile):
 
 def claude_usage(parsed):
     usage_raw = parsed.get("usage") or {}
+    read = usage_raw.get("cache_read_input_tokens", 0)
+    write = usage_raw.get("cache_creation_input_tokens", 0)
     return {
-        "prompt_tokens": (usage_raw.get("input_tokens", 0) + usage_raw.get("cache_creation_input_tokens", 0)
-                           + usage_raw.get("cache_read_input_tokens", 0)),
+        "prompt_tokens": usage_raw.get("input_tokens", 0) + write + read,
         "completion_tokens": usage_raw.get("output_tokens", 0),
+        "cache_read": read,
+        "cache_write": write,
+        "cost_usd": parsed.get("total_cost_usd"),
         "estimated": False,
     }
 
@@ -320,16 +324,22 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
             remedy="re-run /code-walkthrough on the same target",
         )
 
+    # one argv string is capped near 128 KB and is readable in ps, so the prompt goes through a 0600 file
+    with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", errors="replace", prefix="cw-system-", suffix=".md", delete=False) as fh:
+        fh.write(_with_instructions(profile, system))
+        system_file = fh.name
     argv = [
         "claude", "-p", "--safe-mode", "--restricted", f"--tools={tools}",
         "--strict-mcp-config", "--no-session-persistence", "--permission-prompts", "none",
         f"--model={profile['model']}", "--output-format", "json",
-        f"--system-prompt={_with_instructions(profile, system)}",
+        f"--system-prompt-file={system_file}",
     ]
     if schema:
         argv.append(f"--json-schema={json.dumps(schema)}")
     if confine:
-        argv = confine + argv
+        cut = len(confine) - (confine[-1] == "--")
+        argv = confine[:cut] + ["--ro-bind", system_file, system_file] + confine[cut:] + argv
 
     sem = _current_semaphore()
     sem.acquire()
@@ -357,6 +367,7 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
             ) from e
     finally:
         sem.release()
+        os.unlink(system_file)
 
     try:
         parsed = json.loads(out)
@@ -1024,7 +1035,7 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
 def cost_usd(profile, usage):
     pricing = profile.get("price_per_mtok")
     if not pricing:
-        return None
+        return usage.get("cost_usd")
     prompt_cost = usage.get("prompt_tokens", 0) * pricing.get("input", 0)
     completion_cost = usage.get("completion_tokens", 0) * pricing.get("output", 0)
     return (prompt_cost + completion_cost) / 1e6

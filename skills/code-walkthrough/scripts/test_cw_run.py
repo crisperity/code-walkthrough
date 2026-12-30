@@ -10,6 +10,7 @@ import sys
 import subprocess
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -498,6 +499,10 @@ def _requests_for(stub, scope):
     return [r for r in stub.requests if _scope_of(r) == scope]
 
 
+def _system_text(req):
+    return req["messages"][0]["content"]
+
+
 def _tool_msgs(req):
     return [m["content"] for m in req["messages"] if m.get("role") == "tool"]
 
@@ -516,7 +521,7 @@ def test_visuals_pass_repairs_then_writes_visuals_json():
             gate = _tool_msgs(_requests_for(stub, "overview")[1])[-1]
             assert gate.startswith("gate:") and "<img> is not allowed" in gate
             assert gate.endswith("fix and call submit_visuals again")
-            assert "foo.py:run | foo.py:2-2 | changed" in cw_testlib.last_user_text(_requests_for(stub, "overview")[0])
+            assert "foo.py:run | foo.py:2-2 | changed" in _system_text(_requests_for(stub, "overview")[0])
             saved = json.loads((d / "visuals.json").read_text())
             assert saved["pr"]["title"] == "T" and saved["groups"] == [{"index": 0, "html": "<p>g</p>"}]
             assert cw_store.read_meta(d)["steps"]["visuals"]["status"] == "ok"
@@ -687,8 +692,8 @@ def test_visuals_pass_runs_without_symbols_when_there_are_groups():
             d, meta = _visuals_dir(home, tmp, stub, symbols=False)
             stub.script = {"prose-m": [_submit({"pr": None, "groups": [{"index": 0, "html": "<p>n</p>"}]})]}
             assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
-            assert "symbols (id" not in cw_testlib.last_user_text(stub.requests[0])
-            assert "0 | Core | the change | foo.py" in cw_testlib.last_user_text(stub.requests[0])
+            assert "symbols (id" not in _system_text(stub.requests[0])
+            assert "0 | Core | the change | foo.py" in _system_text(stub.requests[0])
 
 
 def _two_group_dir(home, tmp, stub):
@@ -710,7 +715,7 @@ def test_visuals_groups_are_authored_in_parallel_calls_and_merged():
             stub.script = _scoped(overview=[_submit({"overview": _overview()})],
                                   group_0=[_group(0)], group_1=[_group(1)])
             assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
-            assert stub.peak_in_flight == 4
+            assert stub.peak_in_flight == 3  # the first call runs alone
             saved = json.loads((d / "visuals.json").read_text())
             assert set(saved) == {"overview", "pr", "groups"} and saved["overview"]["title"] == "Foo changes"
             assert saved["groups"] == [{"index": 0, "html": "<p>g0</p>"}, {"index": 1, "html": "<p>g1</p>"}]
@@ -798,7 +803,7 @@ def test_visuals_error_inside_the_pass_leaves_the_run_done(monkeypatch):
     with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
         with cw_testlib.StubLLM({}) as stub:
             d, meta = _visuals_dir(home, tmp, stub)
-            monkeypatch.setattr(cw_run, "_visuals_user_text", lambda *a: 1 / 0)
+            monkeypatch.setattr(cw_run, "_visuals_shared_text", lambda *a: 1 / 0)
             assert not cw_run._run_visuals(d, meta, cw_store.load_config(), None)
             assert cw_store.read_meta(d)["steps"]["visuals"]["status"] == "failed"
 
@@ -1101,7 +1106,10 @@ def test_null_language_asks_for_calls_and_writes_model_symdelta():
     first = _requests_for(stub, "overview")[0]
     assert "calls" in first["tools"][-1]["function"]["parameters"]["properties"]
     assert "also submit `calls`" in cw_testlib.last_user_text(first)
-    assert "calls" not in _requests_for(stub, "group-0")[0]["tools"][-1]["function"]["parameters"]["properties"]
+    group = _requests_for(stub, "group-0")[0]
+    assert "also submit `calls`" not in cw_testlib.last_user_text(group)
+    # every picture call sends the same system text and tools, so they share a prompt cache
+    assert len({json.dumps([_system_text(r), r["tools"]]) for r in stub.requests}) == 1
     gate = _tool_msgs(_requests_for(stub, "overview")[1])[-1]
     assert "calls[0].from: foo.py:nope not in diff" in gate
     saved = json.loads(model)
@@ -1117,6 +1125,53 @@ def test_real_symdelta_never_asks_for_calls_or_writes_model_file():
     assert "calls" not in stub.requests[0]["tools"][-1]["function"]["parameters"]["properties"]
     assert all("also submit `calls`" not in cw_testlib.last_user_text(r) for r in stub.requests)
     assert model is None
+
+
+def test_the_first_picture_call_ends_before_the_others_start_even_when_it_fails(monkeypatch):
+    events, lock = [], threading.Lock()
+    real = cw_run.cw_llm.run_tools
+
+    def run_tools(profile, messages, *a, **kw):
+        scope = messages[1]["content"]
+        with lock:
+            first = not events
+            events.append(("start", scope))
+        try:
+            if first:
+                time.sleep(0.2)
+                raise RuntimeError("boom")
+            return real(profile, messages, *a, **kw)
+        finally:
+            with lock:
+                events.append(("end", scope))
+
+    monkeypatch.setattr(cw_run.cw_llm, "run_tools", run_tools)
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
+        with cw_testlib.StubLLM({}) as stub:
+            d, meta = _two_group_dir(home, tmp, stub)
+            stub.script = _scoped(overview=[_submit({"overview": _overview()})],
+                                  group_0=[_group(0)], group_1=[_group(1)])
+            assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+            assert [kind for kind, _ in events[:2]] == ["start", "end"] and events[0][1] == events[1][1]
+            assert len(events) == 8  # concepts, overview and two groups all ran
+
+
+def test_glossary_defaults_to_haiku_unless_the_role_is_set():
+    profiles = {"c": {"kind": "claude-code", "model": "opus"}, "o": {"base_url": "u", "model": "gpt"}}
+    model = lambda roles, **kw: cw_store.role_profile(  # noqa: E731
+        {"profiles": profiles, "roles": roles}, "glossary", **kw)["model"]
+    assert model({"prose": "c"}) == "haiku"
+    assert model({"prose": "c"}, agent={"model": "fable", "config_dir": "/x"}) == "haiku"
+    assert model({"prose": "c", "glossary": "c"}) == "opus"
+    assert model({"prose": "o"}) == "gpt"
+
+
+def test_full_clean_keeps_lifetime_and_drops_usage():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        life = {"input": 7, "builds": {"full": 1, "incremental": 0}}
+        carried = cw_run._full_clean(d, {"lifetime": life, "usage": {"prose": {}}}, d)
+        assert carried == {"lifetime": life}
 
 
 def test_full_clean_keeps_context_json():

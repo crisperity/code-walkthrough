@@ -248,6 +248,24 @@ def test_claude_call_large_prompt_survives_stdin():
             assert fc.log()[-1]["stdin"] == big
 
 
+def test_claude_call_passes_the_system_prompt_through_a_private_file_it_removes():
+    cw_testlib.require_posix()
+    with cw_testlib.temp_home() as tmp:
+        script = {"sonnet": [cw_testlib.claude_result(result="ok")]}
+        with cw_testlib.fake_claude(tmp, script) as fc:
+            seen = Path(tmp) / "confine.json"
+            shim = [sys.executable, "-c",
+                    "import json,os,stat,sys; a=sys.argv[1:]; i=a.index('--'); "
+                    f"json.dump([a[:i], stat.S_IMODE(os.stat(a[1]).st_mode)], open({str(seen)!r}, 'w')); "
+                    "os.execvp(a[i+1], a[i+1:])", "--"]
+            cw_llm.claude_call({"model": "sonnet"}, "secret diff", "go", cwd=Path(tmp), tools="", confine=shim)
+            entry = fc.log()[-1]
+            path = next(a for a in entry["argv"] if a.startswith("--system-prompt-file=")).split("=", 1)[1]
+            assert entry["system_file_text"] == "secret diff" and not Path(path).exists()
+            assert not any("secret diff" in a for a in entry["argv"])
+            assert json.loads(seen.read_text()) == [["--ro-bind", path, path], 0o600]
+
+
 def test_run_claude_tools_feedback_then_done_runs_two_processes():
     cw_testlib.require_posix()
     with cw_testlib.temp_home() as tmp:
@@ -341,8 +359,10 @@ def test_claude_call_usage_mapping_and_cost_none():
         with cw_testlib.fake_claude(tmp, script):
             profile = {"model": "sonnet"}
             _out, got = cw_llm.claude_call(profile, "sys", "go", cwd=Path(tmp), tools="")
-            assert got == {"prompt_tokens": 15, "completion_tokens": 5, "estimated": False}
-            assert cw_llm.cost_usd(profile, got) is None
+            assert got == {"prompt_tokens": 15, "completion_tokens": 5, "cache_read": 3, "cache_write": 2,
+                           "cost_usd": 0.01, "estimated": False}
+            assert cw_llm.cost_usd(profile, got) == 0.01  # no price configured: what claude reported
+            assert cw_llm.cost_usd({**profile, "price_per_mtok": {"input": 1, "output": 2}}, got) == 25 / 1e6
 
 
 def test_claude_call_error_kinds():
@@ -494,7 +514,7 @@ def test_claude_call_argv_is_pinned():
     cw_testlib.require_posix()
     base = ["-p", "--safe-mode", "--restricted", "--tools=Read", "--strict-mcp-config",
             "--no-session-persistence", "--permission-prompts", "none", "--model=sonnet",
-            "--output-format", "json", "--system-prompt=sys"]
+            "--output-format", "json"]
     schema = {"type": "object"}
     with cw_testlib.temp_home() as tmp:
         script = {"sonnet": [cw_testlib.claude_result(result="a")] * 2}
@@ -503,8 +523,10 @@ def test_claude_call_argv_is_pinned():
             cw_llm.claude_call({"model": "sonnet"}, "sys", "p", cwd=Path(tmp), tools="Read", schema=schema)
             log = fc.log()
             assert log[-2]["cwd"] == str(tmp) and log[-2]["stdin"] == "p"
-            assert log[-2]["argv"] == base
-            assert log[-1]["argv"] == base + [f"--json-schema={json.dumps(schema)}"]
+            assert log[-2]["argv"][:-1] == base and log[-2]["system_file_text"] == "sys"
+            assert log[-2]["argv"][-1].startswith("--system-prompt-file=")
+            assert log[-1]["argv"][-1] == f"--json-schema={json.dumps(schema)}"
+            assert log[-1]["argv"][:-2] == base
 
 
 def _assert_dies(pid):

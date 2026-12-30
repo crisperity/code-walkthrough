@@ -269,7 +269,7 @@ def _owned(record, owner):
 
 def tokens_today(owner):
     """Input + output tokens of the turns `owner` started since local midnight, over every walkthrough.
-    Tokens, not dollars: claude-code records have cost_usd None."""
+    Tokens, not dollars: resumed claude-code turns and unpriced profiles have no cost_usd."""
     midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
     total = 0
     # ponytail: reads every qa.jsonl in the store per ask; a per-day ledger if the store grows large
@@ -1116,6 +1116,13 @@ def _stream_once(argv, prompt, *, cwd, timeout, qid, thread_id, on_event, live, 
     return st
 
 
+def _session_total(d, session_id):
+    for r in reversed(read_qa(d)):
+        if r.get("session_id") == session_id and r.get("session_total_usd") is not None:
+            return r["session_total_usd"]
+    return None
+
+
 def _claude_turn(d, record, profile, config, anchor, question, on_event, live, on_usage, anchors=None,
                  prepare=None):
     qid, thread_id, mode = record["qid"], record["thread_id"], record["mode"]
@@ -1166,21 +1173,34 @@ def _claude_turn(d, record, profile, config, anchor, question, on_event, live, o
             sweep=lambda: sweep_outcomes(d, qid, thread_id, on_event),
             env=env)
 
+    def book(result, resumed):
+        usage = cw_llm.claude_usage(result)
+        total = usage["cost_usd"]
+        if total is not None:
+            record["session_total_usd"] = total
+            if resumed:
+                # a resumed result repeats the session's earlier spend
+                last = _session_total(d, prior)
+                usage["cost_usd"] = None if last is None else max(0.0, total - last)
+        on_usage(usage)
+
     st = run(resume=prior) if prior else run(session_id=str(uuid.uuid4()))
     if prior and st["returncode"] != 0 and not st["init"] and not live.get("cancelled"):
         _server_log(f"reseeded thread {thread_id} (resume of {prior} failed)")
         if st["result"]:
-            on_usage(cw_llm.claude_usage(st["result"]))
+            book(st["result"], True)
         with live.get("lock") or contextlib.nullcontext():
             live["text"] = ""
             live["seq"] = live.get("seq", 0) + 1
         st = run(session_id=str(uuid.uuid4()))
+        prior = None
+        record.pop("session_total_usd", None)
 
     if st["init"]:
         record["session_id"] = st["session_id"]
     result = st["result"]
     if result:
-        on_usage(cw_llm.claude_usage(result))
+        book(result, bool(prior))
         denied = [{"tool": p.get("tool_name"), "detail": _tool_detail(p.get("tool_input"))}
                   for p in result.get("permission_denials") or [] if isinstance(p, dict)][:10]
         if denied:

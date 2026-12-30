@@ -399,6 +399,8 @@ def role_profile(config, role, agent=None):
         name = roles.get("prose")
     if name is None and role == "thread":
         name = roles.get("ask")
+    if name is None and role == "glossary":
+        name = roles.get("prose")
     if name is None:
         return None
     profile = config.get("profiles", {}).get(name)
@@ -415,8 +417,13 @@ def role_profile(config, role, agent=None):
             f"profile {name!r} for role {role!r} has no {'/'.join(missing)}",
             remedy=f"fix profiles.{name} in {config_path()}",
         )
-    if agent and kind == "claude-code":
-        profile = {**profile, "model": agent["model"], "config_dir": agent["config_dir"]}
+    if kind == "claude-code":
+        model = profile["model"]
+        if agent:
+            model, profile = agent["model"], {**profile, "config_dir": agent["config_dir"]}
+        if role == "glossary":
+            model = profile["model"] if roles.get("glossary") else "haiku"
+        profile = {**profile, "model": model}
     return {**profile, "name": name}
 
 

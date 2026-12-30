@@ -708,7 +708,7 @@ _CI_STATUS_RE = re.compile(r"^/api/ci/build/([^/]+)/([^/]+)$")
 
 # Keyed by method so the write routes can join as their own "POST"/"PUT" entries.
 _HOSTED = {"GET": re.compile("|".join([
-    r"/health", "|".join(re.escape(p) for p in _PWA_ASSETS), r"/auth/login", r"/auth/callback", r"/walkthrough/?",
+    r"/health", r"/metrics", "|".join(re.escape(p) for p in _PWA_ASSETS), r"/auth/login", r"/auth/callback", r"/walkthrough/?",
     r"/api/walkthroughs", _PAGE_RE.pattern, _EVENTS_RE.pattern, _CI_STATUS_RE.pattern])),
     "PUT": re.compile(_NOTES_RE.pattern),
     "POST": re.compile("|".join([re.escape(_CI_BUILD), _POST_PREVIEW_RE.pattern, _POST_RE.pattern,
@@ -1001,6 +1001,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._tracked(lambda: auth[path](qs))
         if path == "/health":
             return self._tracked(self._route_health)
+        if path == "/metrics":
+            return self._tracked(self._route_metrics)
         m = _CI_STATUS_RE.match(path)
         if m and self.server.cw_daemon.hosted:
             return self._tracked(lambda: self._route_ci_status(m.group(1), m.group(2)))
@@ -1118,6 +1120,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(200, {"ok": True})
         self._send_json(200, {"protocol": cw_store.PROTOCOL, "pid": os.getpid(),
                               "code": cw_store.code_id(), "busy": self.server.cw_daemon.is_working()})
+
+    def _route_metrics(self):
+        # no _check_host: a scraper reaches the server under its in-cluster name, the token is the gate
+        secret = os.environ.get("CW_METRICS_TOKEN")
+        if not self.server.cw_daemon.hosted or not secret:
+            return self._send_text(404, "not found")
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip().encode(), secret.encode()):
+            return self._send_text(401, "unauthorized")
+        self._send(200, "text/plain; version=0.0.4; charset=utf-8", _metrics_text().encode())
 
     def _route_pwa_asset(self, path):
         if not self._check_host():
@@ -3011,6 +3023,36 @@ def _iter_walkthrough_dirs():
         for wid_dir in key_dir.iterdir():
             if wid_dir.is_dir():
                 yield wid_dir
+
+
+def _label(value):
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _metrics_text():
+    cost = ["# HELP cw_cost_usd_total Model spend of a walkthrough's builds and threads, in US dollars.",
+            "# TYPE cw_cost_usd_total counter"]
+    tokens = ["# HELP cw_tokens_total Model tokens of a walkthrough's builds and threads.",
+              "# TYPE cw_tokens_total counter"]
+    builds = ["# HELP cw_builds_total Successful builds of a walkthrough.",
+              "# TYPE cw_builds_total counter"]
+    for d in _iter_walkthrough_dirs():
+        try:
+            meta = cw_store.read_meta(d)
+            if not meta:
+                continue
+            life = meta.get("lifetime") or {}
+            repo = meta.get("gh_repo") or Path(meta.get("repo") or "").name
+            labels = (f'repo="{_label(repo)}",pr="{_label(meta.get("pr") or "")}",'
+                      f'walkthrough="{_label(f"{d.parent.name}/{d.name}")}"')
+            cost.append(f"cw_cost_usd_total{{{labels}}} {life.get('cost_usd') or 0}")
+            tokens += [f'cw_tokens_total{{{labels},type="{kind}"}} {life.get(kind) or 0}'
+                       for kind in ("input", "output", "cache_read", "cache_write")]
+            builds += [f'cw_builds_total{{{labels},kind="{kind}"}} {(life.get("builds") or {}).get(kind) or 0}'
+                       for kind in ("full", "incremental")]
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    return "\n".join(cost + tokens + builds) + "\n"
 
 
 def _mark_interrupted():
