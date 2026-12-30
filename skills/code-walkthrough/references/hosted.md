@@ -228,9 +228,9 @@ neither variable set, no claude-code work starts: all thread routes, including h
 naming the variables, and a build fails its model step with the same message. Builds drop other auth
 sources (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_USE_*` providers, `ant` profiles and federation). The page, notes and posting keep working,
 and openai profiles are not affected. Besides those two variables, only `PATH`, the locale
-variables (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM` and the proxy variables (`HTTPS_PROXY`,
-`HTTP_PROXY`, `NO_PROXY`, `ALL_PROXY` and their lowercase forms) pass through, so keep credentials
-out of proxy URLs.
+variables (`LANG`, `LC_ALL`, `LC_CTYPE`), `TERM`, `ANTHROPIC_BASE_URL` (for an LLM gateway) and the
+proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `ALL_PROXY` and their lowercase forms)
+pass through, so keep credentials out of the gateway and proxy URLs.
 
 Requirements: `bwrap` on the daemon's PATH with user namespaces enabled, and a claude-code profile
 for both the `thread` and `analysis` roles. Without them, thread routes answer 503 (`threads need
