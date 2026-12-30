@@ -851,6 +851,7 @@ def _carry_forward(d, manifest, source_analysis, source_diff, content_only=False
                  if isinstance(f, dict)}
     plan = regen.plan_hunks(cur, prior_hunks)
     roles = {p: role for p, role in old_roles.items() if p not in stale} if carry_notes else {}
+    lost = {r["path"] for r in _unmatched(par, cur)} & set(stale)
     carry = {}
     for n, entry in enumerate(manifest, 1):
         whole = regen.fill_seeds(entry["seed"], plan, roles)
@@ -866,6 +867,8 @@ def _carry_forward(d, manifest, source_analysis, source_diff, content_only=False
                 if not plan.get(regen.hunk_id(path, prefix), {}).get("carry"):
                     pending.append(f"{path}: {h['header']}")
                     keep.setdefault(path, []).append(prefix)
+            if path in lost and keep.get(path) == []:
+                keep[path] = [HUNK_PREFIX.match(h["header"].strip()).group(1) for h in f["hunks"]]
         carry[str(n)] = {"all": whole, "pending": pending, **({"keep": keep} if content_only else {})}
     cur_paths = {r["path"] for r in cur}
     changed = {r["path"] for r in cur if not plan[r["id"]]["carry"]} | {
@@ -889,18 +892,25 @@ def _sibling_carry_forward(d, meta, manifest):
 PRIOR_FILES = ("raw.diff", "analysis.json", "prose.json", "visuals.json", "glossary.json", "symdelta.model.json")
 
 
-def _step_keys(d, meta, config, full):
-    """Per step, what decides its output besides the diff: prompt, model and admin instructions."""
-    def key(role, prompt):
-        profile = _role_profile(d, config, role) or {}
-        parts = [(SKILL_DIR / "prompts" / prompt).read_text(), profile.get("model"),
+def _step_keys(d, meta, config):
+    """Per step, what decides its output besides the diff: prompt, model and admin instructions.
+    notes is the batch workers' key, notes_small the small route's, which writes notes its own way.
+    None never matches: the profile is broken, and the step that needs it reports that itself."""
+    def key(role, *prompts):
+        try:
+            if role == "visuals" and not _role_profile(d, config, role):
+                role = "prose"
+            profile = _role_profile(d, config, role) or {}
+        except cw_store.CWError:
+            return None
+        parts = [*((SKILL_DIR / "prompts" / p).read_text() for p in prompts), profile.get("model"),
                  profile.get("server_instructions")]
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:16]
     return {
-        "notes": key("prose" if full and meta.get("route") == "small" and not meta.get("sibling_of")
-                     else "analysis", "batch.md"),
+        "notes": key("analysis", "batch.md"),
+        "notes_small": key("prose", "batch.md", "prose.md"),
         "prose": key("prose", "prose.md"),
-        "visuals": key("visuals" if _role_profile(d, config, "visuals") else "prose", "visuals.md"),
+        "visuals": key("visuals", "visuals.md"),
         "glossary": key("glossary", "glossary.md"),
     }
 
@@ -936,7 +946,8 @@ def _plan_incremental(d, meta):
     bare, old_bare = _bare_files(text), _bare_files(old_text)
     stale = {p for p, chunk in bare.items() if old_bare.get(p) != chunk}
     return len(cur), {
-        "dir": prior, "analysis": analysis, "added": added, "removed": removed, "stale": stale,
+        "dir": prior, "analysis": analysis, "added": added, "removed": removed,
+        "stale_roles": stale | {r["path"] for r in removed},
         "changed": {r["path"] for r in added + removed} | stale, "hunks_changed": bool(added or removed),
         "same_paths": set(parse_hunks(text)[0]) == set(parse_hunks(old_text)[0]) and not stale,
         "keys": build.get("step_keys") or {},
@@ -2475,10 +2486,19 @@ def run(d, on_event=None):
         manifest = _ensure_split(d, meta, config)
         meta = cw_store.read_meta(d) or meta
         hunk_count, inc = _plan_incremental(d, meta)
-        step_keys = _step_keys(d, meta, config, full=not inc)
-        meta = cw_store.update_meta(d, lambda m: m.update({"step_keys": step_keys}))
+        keys = _step_keys(d, meta, config)
+        analysis_key, small_key = keys["notes"], keys.pop("notes_small")
+        notes_keys = [analysis_key]
         if inc:
-            inc["same"] = {k for k, v in step_keys.items() if inc["keys"].get(k) == v}
+            inc["same"] = {k for k, v in keys.items() if k != "notes" and v and inc["keys"].get(k) == v}
+            wrote = inc["keys"].get("notes") or []
+            if wrote and set(wrote) <= {analysis_key, small_key} - {None}:
+                inc["same"].add("notes")
+                notes_keys = wrote + [analysis_key] if inc["changed"] and analysis_key not in wrote else wrote
+        elif meta.get("route") == "small" and not meta.get("sibling_of"):
+            notes_keys = [small_key]
+        step_keys = {**keys, "notes": notes_keys}
+        meta = cw_store.update_meta(d, lambda m: m.update({"step_keys": step_keys}))
         build = {"mode": "incremental" if inc else "full", "hunks": hunk_count,
                  "changed": len(inc["added"]) if inc else hunk_count}
 
@@ -2490,7 +2510,8 @@ def run(d, on_event=None):
             meta = _sibling_carry_forward(d, meta, manifest)
         elif inc:
             meta, _ = _carry_forward(d, manifest, inc["analysis"], inc["dir"] / "raw.diff",
-                                     content_only=True, carry_notes="notes" in inc["same"], stale=inc["stale"])
+                                     content_only=True, carry_notes="notes" in inc["same"],
+                                     stale=inc["stale_roles"])
         if not (d / "partial.html").exists():
             try:
                 render_partial(d, meta)

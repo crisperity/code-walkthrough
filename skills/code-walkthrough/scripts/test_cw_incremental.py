@@ -80,9 +80,7 @@ class Walk:
         self.config()
 
     def config(self, **models):
-        # one model for notes and prose on the small route, or its first rebuild redoes the notes
-        prose = "analysis-m" if self.route == "small" else "prose-m"
-        models = {"a": "analysis-m", "p": prose, "v": "visuals-m", "g": "glossary-m", **models}
+        models = {"a": "analysis-m", "p": "prose-m", "v": "visuals-m", "g": "glossary-m", **models}
         cw_testlib.write_config(
             self.home, {k: self.stub.profile(m) for k, m in models.items()}, ROLES,
             small_diff_lines=ROUTES[self.route], batch_max_lines=1)
@@ -168,12 +166,14 @@ def test_rebase_with_the_same_content_calls_no_model(route):
         assert meta["lifetime"]["builds"] == {"full": 1, "incremental": 1}
 
 
-def test_a_removed_hunk_updates_the_prose_only():
+def test_a_removed_hunk_rewrites_the_file_role_and_the_prose():
     with walk() as w:
         w.build()
         w.commit(a=A_HEAD.replace("a30 = 'THIRTY'", "a30 = 30"))
         _, meta, calls = w.build()
-        assert "submit_fragment" not in _tools(calls)
+        (fragment,) = [text for tool, text in calls if tool == "submit_fragment"]
+        assert "a.py: role (previously: role a.py)" in fragment and "a.py: @@" not in fragment
+        assert "\n@@ " in fragment and "'TWO'" in fragment
         (prose,) = [text for tool, text in calls if tool == "submit_prose"]
         assert "Removed hunks" in prose and "THIRTY" in prose
         assert meta["build"] == {"mode": "incremental", "hunks": 2, "changed": 0}
@@ -288,15 +288,29 @@ def test_a_file_without_hunks_is_not_invisible(change):
         assert "submit_prose" in _tools(calls)
 
 
-def test_the_first_rebuild_of_a_small_route_keys_notes_on_the_analysis_model():
+@pytest.mark.parametrize("changed_model", ["a", "p"])
+def test_small_route_notes_survive_until_a_model_that_wrote_them_changes(changed_model):
     with walk("small") as w:
-        w.config(p="prose-m")
-        _, full, _ = w.build()
+        w.build()
         w.rebase()
-        _, inc, calls = w.build()
-        assert inc["step_keys"]["notes"] != full["step_keys"]["notes"]
-        assert "submit_fragment" in _tools(calls)
-        w.config(p="prose-m", a="other-m")
+        _, _, calls = w.build()
+        assert calls == []
         w.commit(b=(w.repo / "b.py").read_text().replace("'BEE'", "'WASP'"))
         _, _, calls = w.build()
+        assert not any("THIRTY" in text for tool, text in calls if tool == "submit_fragment")
+        w.config(**{changed_model: "other-m"})  # the page now has notes from both
+        w.commit(b=(w.repo / "b.py").read_text().replace("'WASP'", "'DEUX'"))
+        _, _, calls = w.build()
         assert any("THIRTY" in text for tool, text in calls if tool == "submit_fragment")
+
+
+def test_a_broken_optional_profile_fails_only_its_step():
+    with walk() as w:
+        cw_testlib.write_config(
+            w.home, {"a": w.stub.profile("analysis-m"), "p": w.stub.profile("prose-m"), "bad": {"kind": "nope"}},
+            {**ROLES, "visuals": "bad", "glossary": "bad"}, small_diff_lines=0, batch_max_lines=1)
+        d, meta, _ = w.build()
+        assert not (d / "visuals.json").exists() and not (d / "glossary.json").exists()
+        assert {meta["steps"][s]["status"] for s in ("visuals", "glossary")} == {"failed"}
+        w.rebase()
+        w.build()
