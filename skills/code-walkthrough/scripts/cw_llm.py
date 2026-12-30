@@ -647,7 +647,8 @@ def _probe_confinement(run):
 _HOSTED_ETC = ("resolv.conf", "hosts", "passwd", "group", "nsswitch.conf", "ssl", "ca-certificates", "pki",
                "ld.so.cache", "localtime", "alternatives")
 _HOSTED_ENV_KEEP = ("LANG", "LC_ALL", "LC_CTYPE", "TERM", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
-                    "https_proxy", "http_proxy", "no_proxy", "all_proxy", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+                    "https_proxy", "http_proxy", "no_proxy", "all_proxy", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_BASE_URL")
 
 
 def _under(path, root):
