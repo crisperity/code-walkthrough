@@ -18,7 +18,7 @@ jobs:
     if: contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
     steps:
-      - uses: crisperity/code-walkthrough/skills/code-walkthrough/action@0000000000000000000000000000000000000000 # pin a release tag or a full commit SHA, never a branch: this job holds the secret
+      - uses: crisperity/code-walkthrough/skills/code-walkthrough/action@e4b459cb1badaa4bc124c37953e918bdbc5db453 # pin a release tag or a full commit SHA, never a branch: this job holds the secret
         with:
           server-url: ${{ vars.CW_SERVER_URL }}
           secret: ${{ secrets.CW_CI_SECRET }}
