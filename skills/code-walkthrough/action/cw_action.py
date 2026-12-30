@@ -6,6 +6,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 MARKER = "<!-- code-walkthrough -->"
@@ -21,11 +22,21 @@ class GHError(Exception):
     pass
 
 
-def http(method, url, headers, body=None):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib carries Authorization to whatever host a redirect names, so a 3xx is an error instead."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+_OPEN = urllib.request.build_opener(_NoRedirect).open
+
+
+def http(method, url, headers, body=None, send=None):
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={"User-Agent": "code-walkthrough-action", **headers})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with (send or urllib.request.urlopen)(req, timeout=60) as r:
             return r.status, json.loads(r.read() or b"null"), r.headers
     except urllib.error.HTTPError as e:
         try:
@@ -46,7 +57,7 @@ def write_outputs(**kv):
 
 
 def cw_call(cfg, method, path, body=None):
-    return http(method, cfg["server"] + path, {"Authorization": f"Bearer {cfg['secret']}"}, body)[:2]
+    return http(method, cfg["server"] + path, {"Authorization": f"Bearer {cfg['secret']}"}, body, send=_OPEN)[:2]
 
 
 def post_build(cfg):
@@ -154,8 +165,12 @@ def run(cfg):
 
 
 def config(env):
+    server = env["CW_SERVER"].rstrip("/")
+    url = urllib.parse.urlsplit(server)
+    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1")):
+        sys.exit("::error::server-url must be https://")
     return {
-        "server": env["CW_SERVER"].rstrip("/"),
+        "server": server,
         "secret": env["CW_SECRET"],
         "repo": env["CW_REPO"],
         "pr": int(env["CW_PR"]),

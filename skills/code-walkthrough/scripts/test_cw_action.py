@@ -196,6 +196,18 @@ def test_wait_survives_a_failed_status_poll(tmp_path, monkeypatch):
     assert e.outputs()["status"] == "done" and e.cw.methods("/api/ci/build/k").count("GET") == 3
 
 
+def test_the_secret_only_goes_to_the_https_server_named():
+    env = {"CW_SERVER": "http://cw.example", "CW_SECRET": "s", "CW_REPO": "o/r", "CW_PR": "7", "CW_HEAD_SHA": SHA}
+    with pytest.raises(SystemExit):
+        cw_action.config(env)
+
+    other = Fake(lambda *_: (200, {}, {}))
+    first = Fake(lambda *_: (302, {}, {"Location": other.url}))
+    assert cw_action.cw_call({"server": first.url, "secret": "s"}, "GET", "")[0] == 302
+    assert other.calls == []
+    assert cw_action.gh({"gh_token": "t"}, "GET", first.url)[0] == {}  # GitHub's rename redirects still work
+
+
 def test_5xx_is_retried_until_accepted(tmp_path, monkeypatch):
     posts = seq((502, {}, {}), (503, {}, {}), (202, ACCEPTED, {}))
     e = Env(tmp_path, monkeypatch, lambda m, p, b: posts() if m == "POST" else status("done"))

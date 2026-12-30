@@ -11,6 +11,7 @@ import secrets
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -21,7 +22,10 @@ SESSION_COOKIE = "__Host-cw_s"
 STATE_COOKIE = "__Host-cw_st"
 SESSION_TTL_S = 24 * 3600
 STATE_TTL_S = 600
+ACCESS_TTL_S = 300
 PRUNE_AT = 1000
+NO_ACCESS = {"read": False, "thread": False}
+UNKNOWN_ACCESS = {"read": False, "thread": False, "unknown": True}
 
 
 class AuthError(Exception):
@@ -42,6 +46,7 @@ class Sessions:
         self._lock = threading.Lock()
         self._by_sid = {}
         self._used_states = {}
+        self._access = {}
 
     def create(self, user_id, login, token):
         """-> sid. Expired sessions are pruned once the table passes PRUNE_AT, so it stays bounded by 24h of logins."""
@@ -69,10 +74,51 @@ class Sessions:
             self._used_states[state] = now
             return True
 
+    def repo_access(self, session, repo):
+        """-> {"read", "thread"} for this reviewer on owner/name, from one GET /repos/{repo} with their own
+        token, cached per (user, repo) for ACCESS_TTL_S. A refusal from GitHub is cached; a network
+        error is not. Threads need push or triage, so strangers on a public repo can only read."""
+        key, now = (session.user_id, repo.lower()), time.time()
+        with self._lock:
+            hit = self._access.get(key)
+        if hit and now - hit[0] < ACCESS_TTL_S:
+            return hit[1]
+        try:
+            info = _github("GET", f"https://api.github.com/repos/{repo}", token=session.token)
+            perms = info.get("permissions") if isinstance(info, dict) else None
+            perms = perms if isinstance(perms, dict) else {}
+            access = {"read": isinstance(info, dict), "thread": bool(perms.get("push") or perms.get("triage"))}
+        except urllib.error.HTTPError as e:
+            if not _is_denial(e):
+                return UNKNOWN_ACCESS
+            access = NO_ACCESS
+        except (OSError, ValueError, http.client.HTTPException):
+            return UNKNOWN_ACCESS
+        with self._lock:
+            if len(self._access) > PRUNE_AT:
+                self._access = {k: v for k, v in self._access.items() if now - v[0] < ACCESS_TTL_S}
+            self._access[key] = (now, access)
+        return access
+
     def get(self, sid):
         with self._lock:
             session = self._by_sid.get(sid)
         return session if session and session.expires > time.time() else None
+
+
+def _is_denial(e):
+    """A real refusal, not a rate limit or a GitHub outage, so it is safe to cache."""
+    if e.code == 404:
+        return True
+    if e.code not in (401, 403):
+        return False
+    headers = e.headers or {}
+    if headers.get("x-ratelimit-remaining") == "0" or headers.get("retry-after"):
+        return False
+    try:
+        return b"rate limit" not in (e.read() or b"").lower()
+    except (OSError, ValueError):
+        return True
 
 
 def state_fresh(state):

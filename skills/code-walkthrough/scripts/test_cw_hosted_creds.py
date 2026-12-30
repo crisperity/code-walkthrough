@@ -49,6 +49,11 @@ def hosted_home(monkeypatch):
     ({"pat_dir": "pats"}, False),
     ({"github_client_secret_file": "secret"}, False),
     ({"github_client_id": ""}, False),
+    ({"instructions": {"*": "a", "acme/widgets": "b"}}, True),
+    ({"instructions": "a"}, False),
+    ({"instructions": {"acme": "a"}}, False),
+    ({"instructions": {"*": " "}}, False),
+    ({"instructions": {"Acme/w": "a", "acme/w": "b"}}, False),
 ])
 def test_hosted_validation(tmp_path, patch, ok):
     block = {**cw_testlib.hosted_config(tmp_path), **patch}
@@ -60,6 +65,16 @@ def test_hosted_validation(tmp_path, patch, ok):
     block = cw_store._validate_hosted(block, 1)
     assert block["public_url"] == "https://cw.test"
     assert block["pat_dir"] == str(tmp_path / "pats")
+
+
+@pytest.mark.parametrize("repo,expected", [("Acme/Widgets", "GLOBAL\n\nREPO"), ("other/x", "GLOBAL")])
+def test_admin_instructions_reach_the_system_prompt(hosted_home, tmp_path, repo, expected):
+    cw_testlib.hosted_config(hosted_home, instructions={"*": "GLOBAL", "acme/widgets": "REPO"})
+    cw_store.write_json(tmp_path / "meta.json", {"gh_repo": repo})
+    config = {"profiles": {"p": {"kind": "claude-code", "model": "m"}}, "roles": {"thread": "p"}}
+    profile = cw_run._role_profile(tmp_path, config, "thread")
+    argv = cw_llm.thread_argv(profile, "BASE", mcp_config={}, add_dir=tmp_path, session_id="s")
+    assert f"--system-prompt=BASE\n\nInstructions from the server admin:\n{expected}" in argv
 
 
 def _credential_fill(env, host):
@@ -100,7 +115,7 @@ def test_read_env_refuses_unknown_owner(hosted_home, repo):
         cw_store.read_env(repo)
 
 
-def test_notes_writes_never_carry_pat_but_reads_do(hosted_home, tmp_path):
+def test_notes_writes_carry_only_the_users_token_never_the_pat(hosted_home, tmp_path):
     repo = tmp_path / "work"
     repo.mkdir()
     meta = {"repo": str(repo), "gh_repo": "acme/widget", "pr": 7}
@@ -120,9 +135,12 @@ def test_notes_writes_never_carry_pat_but_reads_do(hosted_home, tmp_path):
     with cw_testlib.fake_gh(tmp_path, threads=[]) as gh:
         for args in writes:
             before = len(gh.log())
-            cw_run._notes(meta, args)
+            with pytest.raises(cw_store.CWError):
+                cw_run._notes(meta, args)
+            assert len(gh.log()) == before, f"{args[0]} reached gh without a user token"
+            cw_run._notes(meta, args, token="gho_user")
             assert len(gh.log()) > before, f"{args[0]} never reached gh, the check proves nothing"
-        assert {e["gh_token_value"] for e in gh.log()} == {None}
+        assert {e["gh_token_value"] for e in gh.log()} == {"gho_user"}
         assert not any(SENTINEL in json.dumps(e) for e in gh.log())
 
         assert cw_run._gh(meta, ["api", "repos/acme/widget/pulls/7/comments"]).returncode == 0
@@ -148,6 +166,7 @@ def test_read_env_is_referenced_only_by_read_paths():
 
 
 def test_harden_env_sets_empty_gh_config_and_workers_inherit_it(hosted_home, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     cw_store.harden_env()
     env = cw_llm.claude_env()
     assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env
@@ -228,6 +247,25 @@ def test_read_env_rewrites_a_deleted_or_non_executable_askpass(hosted_home):
     assert os.access(cw_store.read_env("acme/widget")["GIT_ASKPASS"], os.X_OK)
     askpass.unlink()
     assert os.access(cw_store.read_env("acme/widget")["GIT_ASKPASS"], os.X_OK)
+
+
+def test_hosted_claude_runs_only_on_the_servers_own_credential(hosted_home, monkeypatch, tmp_path):
+    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(cw_llm.subprocess, "Popen", lambda *a, **k: pytest.fail("claude was spawned"))
+    profile = {"model": "sonnet", "config_dir": str(tmp_path / "personal")}
+    for spawn in (lambda: cw_llm.claude_call(profile, "s", "p", cwd=tmp_path, tools=""),
+                  lambda: cw_llm.claude_stream(["claude"], "p", cwd=tmp_path, timeout=1, on_line=print)):
+        with pytest.raises(cw_llm.LLMError) as e:
+            spawn()
+        assert e.value.kind == "auth" and e.value.remedy
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "tok")
+    for k in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_PROFILE"):
+        monkeypatch.setenv(k, "1")
+    env = cw_llm.claude_env(profile)
+    assert env["CLAUDE_CONFIG_DIR"] == str(hosted_home / "claude-hosted")
+    assert not [k for k in env if k.startswith("CLAUDE_CODE_USE_") or k in cw_llm._HOSTED_AUTH_DROP]
 
 
 def test_service_install_aborts_on_a_broken_hosted_config(hosted_home, monkeypatch, capsys):

@@ -26,7 +26,17 @@ import cw_mcp  # noqa: E402
 import cw_server  # noqa: E402
 import cw_store  # noqa: E402
 import cw_testlib  # noqa: E402
-from test_cw_server import KEY, WID, FakeRunner, _make_walkthrough  # noqa: E402
+from test_cw_server import KEY, WID, FakeRunner  # noqa: E402
+from test_cw_server import _make_walkthrough as _make_local  # noqa: E402
+
+
+def _make_walkthrough(home, **kw):
+    """A walkthrough of o/r: hosted mode only serves walkthroughs of a GitHub repo."""
+    d, meta = _make_local(home, **kw)
+    meta["gh_repo"] = "o/r"
+    cw_store.write_json(d / "meta.json", meta)
+    return d, meta
+
 
 PUBLIC = "https://cw.test"
 HOST = "cw.test"
@@ -129,9 +139,13 @@ def _probes():
 
 
 def _allowed(method, path):
+    if method == "PUT":
+        return bool(cw_server._NOTES_RE.match(path))
     if method == "POST":
-        return path == "/api/ci/build"
-    return method == "GET" and (
+        return path == "/api/ci/build" or any(
+            rx.match(path) for rx in (cw_server._POST_PREVIEW_RE, cw_server._POST_RE, cw_server._PUBLISH_ONE_RE,
+                                      cw_server._HOSTED_THREADS["POST"]))
+    return method == "GET" and (cw_server._QA_RE.match(path) or
         path in {"/health", "/auth/login", "/auth/callback", "/walkthrough", "/walkthrough/", "/api/walkthroughs",
                  *cw_server._PWA_ASSETS} or cw_server._PAGE_RE.match(path) or cw_server._EVENTS_RE.match(path)
         or cw_server._CI_STATUS_RE.match(path))

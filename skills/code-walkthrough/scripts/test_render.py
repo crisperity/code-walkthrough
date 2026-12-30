@@ -446,6 +446,56 @@ def test_live_reload_flushes_notes_before_reloading():
     assert "Promise.race" in body
 
 
+def test_ls_key_is_scoped_per_hosted_user_and_unchanged_otherwise():
+    # Two reviewers on one browser must not read each other's cached drafts.
+    line = re.search(r"function lsKey\(name,id\)\{.*?\}\n", _real_template()).group(0)
+    _node(line + """
+const k=(L)=>{global.window={CW_LIVE:L};return lsKey('hr-notes','t1')};
+const assert=require('assert');
+assert.deepStrictEqual([k({key:'K',user:42}),k({key:'K',user:43}),k({key:'K'})],
+  ['K/42/hr-notes:t1','K/43/hr-notes:t1','K/hr-notes:t1']);
+""")
+
+
+def test_pagehide_and_reload_send_notes_only_when_a_save_is_pending():
+    # Hosted: an always-send would overwrite drafts the server just re-anchored with the stale page copy.
+    t = _real_template()
+    body = re.search(r"function doReload\(\)\{(.*?)\n    \}", t, re.S).group(1)
+    assert "__cwFlushPendingPut" in body
+    block = "let putNotesTimer=null;" + _between(t, "let putNotesTimer=null;", "window.__cwMdEl=mdEl;")
+    _node("""
+const assert=require('assert');
+const state={notes:[]};let puts=[],handlers={};
+global.fetch=(u,o)=>{puts.push(o.keepalive);return Promise.resolve()};
+global.window={CW_LIVE:{api:'/a',token:'t'},addEventListener(e,f){handlers[e]=f}};
+""" + block + """
+handlers.pagehide();window.__cwFlushPendingPut();
+assert.deepStrictEqual(puts,[]);
+schedulePutNotes();handlers.pagehide();
+assert.deepStrictEqual(puts,[true]);
+schedulePutNotes();window.__cwFlushPendingPut();
+assert.deepStrictEqual(puts,[true,true]);
+""")
+
+
+def test_load_state_shows_the_hosted_reviewers_in_review_notes():
+    t = _real_template()
+    load = "function loadState(){" + _between(t, "function loadState(){", "  let state=loadState();")
+    _node("""
+const assert=require('assert');
+global.document={getElementById:()=>({textContent:JSON.stringify({meta:{id:'t'},notes:[
+  {id:'g1',origin:'github',state:'posted'},{id:'r1',origin:'local',state:'in_review'}]})})};
+global.localStorage={getItem:()=>null};
+global.window={CW_LIVE:{key:'K',user:1,drafts:[{id:'d1',origin:'local',state:'draft'}],
+  in_review:[{id:'r1',origin:'local',state:'in_review'},{id:'r2',origin:'local',state:'in_review'}]}};
+function lsKey(name,id){return name+id}
+""" + load + """
+assert.deepStrictEqual(loadState().notes.map(n=>n.id),['g1','r1','d1','r2']);
+window.CW_LIVE.drafts=null;
+assert.deepStrictEqual(loadState().notes.map(n=>n.id),['g1','r1','r2']);
+""")
+
+
 _FAKE_DOM = """
 const mk=tag=>({tag,className:'',kids:[],attrs:{},hidden:false,
   setAttribute(k,v){this.attrs[k]=v},append(...x){this.kids.push(...x)},

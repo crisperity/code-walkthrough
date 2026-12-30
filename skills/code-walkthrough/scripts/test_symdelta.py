@@ -1536,3 +1536,11 @@ def test_add_worktree_with_symlinks_false_checks_out_a_regular_file(tmp_path):
         assert checked_out.read_text() == "target.txt"
     finally:
         symdelta.remove_worktree(repo, worktree_path)
+
+
+def test_hosted_runs_nothing_that_can_execute_the_pr(tmp_path, monkeypatch):
+    monkeypatch.setattr(symdelta.cw_store, "hosted", lambda: {"public_url": "https://cw.test"})
+    monkeypatch.setattr(symdelta, "check_typescript_tooling", _raises(AssertionError("language server probed")))
+    monkeypatch.setattr(symdelta, "build_extractor", _raises(AssertionError("go toolchain run")))
+    assert symdelta.analyse_lsp(tmp_path, "base", "head", "rust")["language"] is None
+    assert symdelta.analyse_go(tmp_path, "base", "head")["language"] is None

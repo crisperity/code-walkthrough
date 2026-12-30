@@ -50,6 +50,8 @@ In live non-explain mode, after `walkthrough_start` do the ticket lookup of `ref
 
 Setup, config keys, cost, data egress and the full remedy table: `references/live.md`.
 
+Running one shared instance for a team, with GitHub sign-in and a CI build per PR: `references/hosted.md`.
+
 ### Catching up
 
 When the user returns after working on the page, call `walkthrough_get(id, parts: ["threads"])` first (`walkthrough_list(repo)` finds the id). It returns open and resolved threads, all their turns, the agent's page edits and the user's local drafts.

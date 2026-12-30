@@ -159,6 +159,13 @@ def _agent_of(d):
     return cw_llm.valid_agent((cw_store.read_meta(d) or {}).get("claude"))
 
 
+def _role_profile(d, config, role):
+    """role_profile for a model call on walkthrough `d`, carrying the hosted admin's instructions."""
+    profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+    text = cw_store.server_instructions((cw_store.read_meta(d) or {}).get("gh_repo"))
+    return {**profile, "server_instructions": text} if profile and text else profile
+
+
 def gh_env(meta):
     """(repo, env) for a gh subprocess: this walkthrough's repo and the environment with
     both GH_TOKEN and GITHUB_TOKEN removed, so a shared daemon never posts under whichever
@@ -181,21 +188,32 @@ def _gh(meta, args, *, stdin=None, timeout=60):
         raise cw_store.CWError("gh timed out", remedy="check gh auth status, or raise this call's timeout") from e
 
 
+def pr_author(meta):
+    """The PR author's login, or None when the lookup fails."""
+    try:
+        author = _gh(meta, ["pr", "view", str(meta["pr"]), "--repo", meta["gh_repo"],
+                            "--json", "author"])
+        if author.returncode != 0:
+            return None
+        return (json.loads(author.stdout).get("author") or {}).get("login") or None
+    except (cw_store.CWError, ValueError, AttributeError, OSError):
+        return None
+
+
 def own_pr(meta):
-    """True/False when the PR author is / is not the gh viewer; None when either lookup fails."""
+    """True/False when the PR author is / is not the gh viewer; None when either lookup fails
+    or hosted (there each reviewer is compared by login against meta.pr_author)."""
     if cw_store.hosted():
         return None
     try:
         viewer = _gh(meta, ["api", "user"])
-        author = _gh(meta, ["pr", "view", str(meta["pr"]), "--repo", meta["gh_repo"],
-                            "--json", "author"])
-        if viewer.returncode != 0 or author.returncode != 0:
+        if viewer.returncode != 0:
             return None
         login = json.loads(viewer.stdout).get("login")
-        pr_author = (json.loads(author.stdout).get("author") or {}).get("login")
     except (cw_store.CWError, ValueError, AttributeError, OSError):
         return None
-    return None if not login or not pr_author else login == pr_author
+    author = pr_author(meta)
+    return None if not login or not author else login == author
 
 
 def agent_gh_token(meta):
@@ -216,8 +234,17 @@ def agent_gh_token(meta):
     return tok.stdout.strip() if tok.returncode == 0 else None
 
 
-def _notes(meta, args, *, stdin=None):
+_WRITE_CMDS = ("deliver", "publish", "submit", "resolve", "review-info")
+
+
+def _notes(meta, args, *, stdin=None, token=None):
+    """Run notes.py. Hosted, the write subcommands need the reviewer's own token and carry it as
+    GH_TOKEN; refused before any process starts when there is none."""
     repo, env = gh_env(meta)
+    if cw_store.hosted() and args and args[0] in _WRITE_CMDS:
+        if not token:
+            raise cw_store.CWError("sign in again: no GitHub token for this session")
+        env["GH_TOKEN"] = token
     return subprocess.run([sys.executable, str(SCRIPTS_DIR / "notes.py"), *args],
                            cwd=repo, env=env, input=stdin, capture_output=True, text=True)
 
@@ -239,7 +266,7 @@ def safe_path(d, rel):
         common = os.path.commonpath([str(real), str(root_real)])
     except ValueError:
         raise cw_store.CWError(f"refused: {rel!r}")
-    if common != str(root_real):
+    if common != str(root_real) or (root == d and real.relative_to(root_real).parts[:1] == ("users",)):
         raise cw_store.CWError(f"refused: {rel!r}")
     return root_real, real
 
@@ -290,8 +317,10 @@ def read_tools(d):
             result = subprocess.run(argv, capture_output=True, text=True, timeout=GREP_TIMEOUT)
         except subprocess.TimeoutExpired:
             return "grep timed out"
-        lines = (result.stdout or "").splitlines()[:GREP_MAX_LINES]
-        lines = [line[:GREP_MAX_CHARS] for line in lines]
+        lines = (result.stdout or "").splitlines()
+        if is_walkthrough_root:
+            lines = [line for line in lines if not line.startswith("users/")]
+        lines = [line[:GREP_MAX_CHARS] for line in lines[:GREP_MAX_LINES]]
         return "\n".join(lines)
 
     def _list_dir(args):
@@ -383,7 +412,7 @@ def _make_on_usage(d, role, on_event, config):
             u["calls"] += 1
             u["prompt_tokens"] += usage.get("prompt_tokens", 0)
             u["completion_tokens"] += usage.get("completion_tokens", 0)
-            profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+            profile = _role_profile(d, config, role)
             cost = cw_llm.cost_usd(profile, usage) if profile else None
             if cost is not None:
                 u["cost_usd"] = (u.get("cost_usd") or 0.0) + cost
@@ -658,7 +687,7 @@ def _submit_fragment_handler(d, n, batch_diff, seed, state, withheld=()):
 
 
 def _run_fragment_conversation(d, n, entry, config, on_event, role, extra_lines=None, hint=None, stub_paths=()):
-    profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+    profile = _role_profile(d, config, role)
     if profile is None:
         return False, None, [f"no profile for role {role}"], None
 
@@ -733,7 +762,7 @@ def _run_batch(d, n, entry, config, on_event):
     last_error = None
     stub_paths = set()
     for role in ("analysis", "escalate"):
-        profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+        profile = _role_profile(d, config, role)
         if profile is None:
             continue
         attempts += 1
@@ -863,7 +892,7 @@ def _run_prose(d, meta, config, on_event, batch_count):
     _, diff_files = parse_hunks(raw_diff)
     diff_paths = set(diff_files)
 
-    profile = cw_store.role_profile(config, "prose", agent=_agent_of(d))
+    profile = _role_profile(d, config, "prose")
     if profile is None:
         _emit_step(d, on_event, "prose", "failed", error="no profile for role prose")
         return "failed", ["no profile for role prose"]
@@ -1040,8 +1069,8 @@ def _run_visuals(d, meta, config, on_event, force=False):
         if not analysis or (not n_groups and not visuals.symbol_digest(symdelta) and not need_calls):
             _emit_step(d, on_event, "visuals", "skipped")
             return False
-        role = "visuals" if cw_store.role_profile(config, "visuals", agent=_agent_of(d)) else "prose"
-        profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+        role = "visuals" if _role_profile(d, config, "visuals") else "prose"
+        profile = _role_profile(d, config, role)
         if profile is None:
             _emit_step(d, on_event, "visuals", "failed", error="no profile for role prose")
             return False
@@ -1228,7 +1257,7 @@ def _run_glossary(d, meta, config, on_event, force=False):
         if not text:
             _emit_step(d, on_event, "glossary", "skipped")
             return False
-        profile = cw_store.role_profile(config, "prose", agent=_agent_of(d))
+        profile = _role_profile(d, config, "prose")
         if profile is None:
             _emit_step(d, on_event, "glossary", "failed", error="no profile for role prose")
             return False
@@ -1349,7 +1378,7 @@ def _run_small(d, meta, config, on_event):
     stub_paths = set()
     entry_paths = [f["path"] for f in seed["files"]]
     for role in ("prose", "escalate"):
-        profile = cw_store.role_profile(config, role, agent=_agent_of(d))
+        profile = _role_profile(d, config, role)
         if profile is None:
             continue
         attempts += 1
@@ -1578,16 +1607,20 @@ def _submit_resolution_handler(d, n, thread_id, window_shas, diffs, seed, state_
     return handler
 
 
-def _thread_worker(d, n, seed, diffs, config, on_event=None):
+def _thread_worker(d, n, seed, diffs, config, on_event=None, confine=None):
     """One resolved-thread conversation (2g step 4): role analysis, no escalate. Writes
     resolutions/thread-N.json and the regen cache copy on a passing answer. `diffs` is the
     full commit-sha -> diff map fanout_threads.py index wrote, independent of whatever subset
     (if any) the seed itself inlined."""
     name = f"thread-{n}"
     _emit_step(d, on_event, name, "running")
-    profile = cw_store.role_profile(config, "analysis", agent=_agent_of(d))
+    profile = _role_profile(d, config, "analysis")
     if profile is None:
         _emit_step(d, on_event, name, "failed", error="no profile for role analysis")
+        return None
+
+    if confine and profile.get("kind") != "claude-code":
+        _emit_step(d, on_event, name, "failed", error="hosted threads need a claude-code profile")
         return None
 
     thread_id = seed["thread_id"]
@@ -1611,6 +1644,7 @@ def _thread_worker(d, n, seed, diffs, config, on_event=None):
             profile, messages, tools, local_handlers, max_rounds=10,
             max_tokens=config["max_conversation_tokens"], timeout=config["timeout_s"],
             on_usage=_make_on_usage(d, "analysis", on_event, config), cwd=d / "head",
+            confine=confine,
         )
     except cw_llm.LLMError as e:
         error = str(e)
@@ -1705,7 +1739,7 @@ def applied_resolution(d, thread_id):
     return ((cw_store.read_json(d / "state.json", default=None) or {}).get("resolutions") or {}).get(thread_id)
 
 
-def resolve_one_thread(d, meta, config, thread_id, on_event=None):
+def resolve_one_thread(d, meta, config, thread_id, on_event=None, confine=None):
     """2g for one resolved thread, on demand: a cached or already-applied answer is returned
     without a model call, otherwise one worker runs. The gated resolution is applied to
     state.json. Returns the resolution object; raises CWError when there is none."""
@@ -1728,7 +1762,7 @@ def resolve_one_thread(d, meta, config, thread_id, on_event=None):
         seed, _ = fanout_threads.build_seed(thread, window, diffs, 400, entry)
         token = hashlib.sha1(thread_id.encode()).hexdigest()[:8]
         try:
-            result = _thread_worker(d, token, seed, diffs, config, on_event)
+            result = _thread_worker(d, token, seed, diffs, config, on_event, confine)
             step = (cw_store.read_meta(d) or {}).get("steps", {}).get(f"thread-{token}") or {}
         finally:
             cw_store.update_meta(d, lambda m: m.get("steps", {}).pop(f"thread-{token}", None))
@@ -1787,10 +1821,15 @@ def _final_build(d, meta, config, on_event):
 
         if meta.get("pr"):
             if sync_pr(d, meta, on_event):
-                viewer_owns = own_pr(meta)
-                cw_store.update_meta(d, lambda m: m.update({"own_pr": viewer_owns}))
+                if cw_store.hosted():
+                    author = pr_author(meta)
+                    cw_store.update_meta(d, lambda m: m.update({"pr_author": author}))
+                else:
+                    viewer_owns = own_pr(meta)
+                    cw_store.update_meta(d, lambda m: m.update({"own_pr": viewer_owns}))
             _resolve_threads(d, meta, config, on_event)
 
+        _reanchor_users(d)
         _emit_step(d, on_event, "render", "running")
         render_args = ["render", "--dir", str(d), "--slug", meta["slug"]]
         if meta.get("title"):
@@ -1812,6 +1851,26 @@ def _final_build(d, meta, config, on_event):
     _emit_step(d, on_event, "render", "ok")
     _emit_step(d, on_event, "run", "done")
     return True
+
+
+def _reanchor_users(d):
+    """Hosted: move every reviewer's own notes onto the rebuilt diff (their files never see the
+    bot's reanchor). Caller holds dir_lock."""
+    diff = d / "raw.diff"
+    if not diff.exists():
+        return
+    text = diff.read_text(errors="replace")
+    anchors = notes.diff_anchors(text)
+    for f in [*d.glob("users/*/state.json"), *d.glob("users/*/page-notes.json")]:
+        data = cw_store.read_json(f, default=None)
+        if not isinstance(data, dict) or not isinstance(data.get("notes"), list):
+            continue
+        for note in data["notes"]:
+            try:
+                notes.reanchor_note(note, anchors)
+            except (KeyError, TypeError, AttributeError):
+                pass
+        cw_store.write_json(f, data)
 
 
 def _diff_range(base, head, explain):

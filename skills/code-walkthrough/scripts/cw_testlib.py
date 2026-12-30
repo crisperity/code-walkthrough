@@ -294,6 +294,11 @@ log_path = root / "log.jsonl"
 OP_RE = re.compile(r"(?:query|mutation)\\s+(\\w+)")
 
 
+def _poster():
+    token = os.environ.get("GH_TOKEN") or ""
+    return token[4:] if token.startswith("gho_") else "fake"
+
+
 def _load(name, default):
     path = root / name
     return json.loads(path.read_text()) if path.exists() else default
@@ -406,7 +411,7 @@ if len(argv) >= 2 and argv[0] == "api" and argv[1] == "graphql":
         comments = _load("comments.json", [])
         comments.append({"id": 1000 + n, "node_id": "C_%d" % n, "path": variables.get("path"),
                           "line": variables.get("line"), "side": variables.get("side"),
-                          "body": variables.get("body"), "user": {"login": "fake"},
+                          "body": variables.get("body"), "user": {"login": _poster()},
                           "created_at": "2000-01-01T00:00:00Z", "html_url": "",
                           "in_reply_to_id": None})
         _save("comments.json", comments)

@@ -261,6 +261,74 @@ def dir_lock(d):
         return _DIR_LOCKS.setdefault(key, threading.Lock())
 
 
+def user_dir(d, session):
+    """Where one reviewer's own notes live: d itself on localhost (no session), d/users/<GitHub id> hosted.
+    session is a session or a bare GitHub id."""
+    return Path(d) if session is None else Path(d) / "users" / str(getattr(session, "user_id", session))
+
+
+def pr_authored_by(meta, login):
+    """Hosted own_pr: whether this reviewer's login is the PR author recorded at build time; None when unknown."""
+    author = meta.get("pr_author")
+    return author.lower() == login.lower() if author and login else None
+
+
+def _is_user_note(n):
+    return n.get("origin") == "local" and n.get("state") in ("draft", "in_review")
+
+
+def _overlay(shared, mine, keep=None):
+    """shared plus the notes in `mine` (those passing keep) whose id shared does not already have."""
+    ids = {n.get("id") for n in shared}
+    return shared + [n for n in mine if (keep is None or keep(n)) and n.get("id") not in ids]
+
+
+def user_notes(d, session):
+    """Shared posted and GitHub notes plus this reviewer's own in_review notes and drafts."""
+    shared = (read_json(Path(d) / "state.json", default=None) or {}).get("notes", [])
+    if session is None:
+        return shared
+    mine = (read_json(user_dir(d, session) / "state.json", default=None) or {}).get("notes", [])
+    return _overlay(shared, mine)
+
+
+def merge_user_state(d, session):
+    """Hosted: writes users/<id>/state.json as the shared meta and notes plus the user's own, the
+    shape notes.py works on unchanged. Under dir_lock. -> its path."""
+    split_user_state(d, session, recover=True)
+    ud = user_dir(d, session)
+    ud.mkdir(parents=True, exist_ok=True)
+    shared = read_json(Path(d) / "state.json", default=None) or {}
+    mine = (read_json(ud / "state.json", default=None) or {}).get("notes", [])
+    write_json(ud / "state.json", {"meta": shared.get("meta") or {},
+                                   "notes": _overlay(shared.get("notes", []), mine, _is_user_note)})
+    return ud / "state.json"
+
+
+def split_user_state(d, session, recover=False):
+    """Undo merge_user_state, under dir_lock: notes that are no longer draft or in_review go to the
+    shared state.json (upserted by id; a posted note drops the shared GitHub copy with its gh_id),
+    the rest stay in the user's file. Safe to call twice. recover (a merged file left by a crash)
+    moves only local notes, so a stale copy never overwrites GitHub notes a sync has since updated."""
+    ud = user_dir(d, session)
+    merged = read_json(ud / "state.json", default=None)
+    if not isinstance(merged, dict) or "meta" not in merged:
+        return
+    notes = merged.get("notes", [])
+    shared = read_json(Path(d) / "state.json", default=None) or {}
+    gh_ids = {n.get("gh_id") for n in notes if n.get("origin") == "local" and n.get("gh_id") is not None
+              and not _is_user_note(n)}
+    dupe = lambda n: n.get("origin") == "github" and n.get("gh_id") in gh_ids  # noqa: E731
+    moved = {n.get("id"): n for n in notes if not _is_user_note(n) and not dupe(n)
+             and not (recover and n.get("origin") != "local")}
+    kept = [moved.pop(n.get("id"), n) for n in shared.get("notes", []) if not dupe(n)]
+    merged_notes = kept + list(moved.values())
+    if merged_notes != shared.get("notes"):
+        shared["notes"] = merged_notes
+        write_json(Path(d) / "state.json", shared)
+    write_json(ud / "state.json", {"notes": [n for n in notes if _is_user_note(n)]})
+
+
 def usage_total(meta):
     prompt_tokens = 0
     completion_tokens = 0
@@ -407,11 +475,26 @@ def _validate_hosted(block, port):
         raise CWError("hosted mode needs an integer `port` in config.json", remedy="set `port` in config.json")
     if len({str(o).lower() for o in ci_files}) != len(ci_files):
         raise CWError("invalid hosted config: ci_owner_secret_files has owners that differ only in case", remedy=fix)
+    extra = block.get("instructions", {})
+    if (not isinstance(extra, dict)
+            or any(not (k == "*" or NAME_RE.fullmatch(k)) or not isinstance(v, str) or not v.strip()
+                   for k, v in extra.items())
+            or len({k.lower() for k in extra}) != len(extra)):
+        raise CWError('invalid hosted config: instructions must be an object of "*" or owner/name '
+                      "(unique ignoring case) -> non-empty string", remedy=fix)
     host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
     netloc = host + (f":{url_port}" if url_port and url_port != 443 else "")
     return {**{k: block[k] for k in HOSTED_KEYS}, "public_url": f"https://{netloc}", "netloc": netloc,
             "ci_secret_file": block.get("ci_secret_file"),
-            "ci_owner_secret_files": {str(o).lower(): p for o, p in ci_files.items()}}
+            "ci_owner_secret_files": {str(o).lower(): p for o, p in ci_files.items()},
+            "instructions": {k.lower(): v.strip() for k, v in extra.items()}}
+
+
+def server_instructions(gh_repo):
+    """The admin's hosted.instructions for owner/name: the "*" text, then the repo's. "" in localhost mode."""
+    extra = (hosted() or {}).get("instructions") or {}
+    keys = ["*"] + ([gh_repo.lower()] if gh_repo else [])
+    return "\n\n".join(extra[k] for k in keys if k in extra)
 
 
 @functools.cache

@@ -67,12 +67,14 @@ def choose_agent(d, agent, remember=True):
     cw_store.update_config(keep)
 
 
-def trusted_by(meta, config, d=None):
+def trusted_by(meta, config, d=None, login=None):
     """Why Full is available for this walkthrough's repo: "own_pr", "repo", "org", or None. Never
-    calls out; own_pr is the value cw_run.run cached in meta."""
+    calls out; own_pr is the value cw_run.run cached in meta. Hosted, that cache is ignored and
+    the reviewer's `login` is compared with meta.pr_author instead."""
     if meta.get("sibling_of"):
         return None
-    if meta.get("own_pr") is True:
+    own = cw_store.pr_authored_by(meta, login) if cw_store.hosted() else meta.get("own_pr")
+    if own is True:
         return "own_pr"
     cfg = config.get("trust")
     cfg = cfg if isinstance(cfg, dict) else {}

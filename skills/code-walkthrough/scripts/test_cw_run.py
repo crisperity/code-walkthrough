@@ -945,6 +945,18 @@ def test_safe_path_refuses_every_escape():
             pass
 
 
+def test_build_tools_cannot_reach_reviewer_drafts(tmp_path):
+    cw_testlib.require_git()
+    (tmp_path / "head").mkdir()
+    (tmp_path / "users" / "7").mkdir(parents=True)
+    (tmp_path / "users" / "7" / "state.json").write_text("private draft\n")
+    (tmp_path / "notes.txt").write_text("private draft of the build\n")
+    _tools, handlers = cw_run.read_tools(tmp_path)
+    assert handlers["read_file"]({"path": "walkthrough/users/7/state.json"}).startswith("refused")
+    assert handlers["list_dir"]({"path": "walkthrough/users"}).startswith("refused")
+    assert handlers["grep"]({"pattern": "private draft", "path": "walkthrough"}) == "notes.txt:1:private draft of the build"
+
+
 def test_grep_with_pathological_pattern_returns_within_timeout(monkeypatch):
     cw_testlib.require_git()
     monkeypatch.setattr(cw_run, "GREP_TIMEOUT", 0.3)

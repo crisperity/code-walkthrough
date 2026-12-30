@@ -36,6 +36,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPTS_DIR.parent
 
 sys.path.insert(0, str(SCRIPTS_DIR))
+import cw_store  # noqa: E402
 import fanout  # noqa: E402  in-process merge, per the phase 2 import convention (section 0)
 
 
@@ -102,7 +103,7 @@ def _import_page_notes(d, state_path):
     """Fold page-notes.json's local drafts into state_path, dropping any local draft the page
     no longer has. A no-op (and not an error) when there is nothing to import yet."""
     notes_path = d / "page-notes.json"
-    if not notes_path.exists():
+    if cw_store.hosted() or not notes_path.exists():
         return True
     return _run_ok(
         "notes.py",

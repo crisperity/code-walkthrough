@@ -655,6 +655,7 @@ def test_snapshot_mid_turn_carries_buffer_and_late_client_converges():
             assert _reduce(events_a)[qid] == full
             assert _reduce(events_b)[qid] == full
             assert daemon.inflight(key, wid) == []
+            assert "owner" not in cw_ask.read_qa(d)[0]
 
 
 def test_events_registers_before_building_snapshot():
@@ -663,8 +664,8 @@ def test_events_registers_before_building_snapshot():
         with running_daemon() as daemon:
             real = daemon.inflight
 
-            def inflight_then_emit(key, wid):
-                turns = real(key, wid)
+            def inflight_then_emit(key, wid, owner=None):
+                turns = real(key, wid, owner)
                 daemon.hub.emit(key, wid, "delta", {"qid": "q-0", "thread_id": "q-0", "seq": 1, "text": "x"})
                 return turns
 
@@ -826,7 +827,7 @@ def test_full_turns_queue_behind_each_other_review_turns_do_not(monkeypatch):
         d = ask._claude_done(home)
         key, wid = d.parent.name, d.name
         with running_daemon() as daemon:
-            monkeypatch.setattr(daemon.hub, "emit", lambda k, w, ev, data: events.append((ev, data)))
+            monkeypatch.setattr(daemon.hub, "emit", lambda k, w, ev, data, owner=None: events.append((ev, data)))
 
             def start(qid, thread, mode):
                 release[qid] = threading.Event()
@@ -1197,7 +1198,7 @@ def test_resolve_thread_applied_resolution_is_done_at_once_without_a_worker_and_
         _resolve_thread_setup(home, {"T1": {"thread_id": "T1", "outcome": "none"}})
         monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread",
                             lambda *a, **k: (_ for _ in ()).throw(AssertionError("worker ran")))
-        monkeypatch.setattr(cw_server._Handler, "_render_page", lambda self, d, meta, key, wid: ({"rev": 9}, None))
+        monkeypatch.setattr(cw_server, "render_page", lambda daemon, d, meta, key, wid: ({"rev": 9}, None))
         with running_daemon() as daemon:
             sock = _sse_connect(daemon, KEY, WID)
             try:
@@ -1215,7 +1216,7 @@ def test_resolve_thread_runs_worker_in_background_emits_events_and_rerenders(mon
     with cw_testlib.temp_home() as home:
         _resolve_thread_setup(home)
         monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread", lambda *a, **k: resolution)
-        monkeypatch.setattr(cw_server._Handler, "_render_page", lambda self, d, meta, key, wid: ({"rev": 9}, None))
+        monkeypatch.setattr(cw_server, "render_page", lambda daemon, d, meta, key, wid: ({"rev": 9}, None))
         with running_daemon() as daemon:
             sock = _sse_connect(daemon, KEY, WID)
             try:
@@ -1233,7 +1234,7 @@ def _resolve_thread_failure(monkeypatch, resolve, render):
     with cw_testlib.temp_home() as home:
         _resolve_thread_setup(home)
         monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread", resolve)
-        monkeypatch.setattr(cw_server._Handler, "_render_page", render)
+        monkeypatch.setattr(cw_server, "render_page", render)
         with running_daemon() as daemon:
             sock = _sse_connect(daemon, KEY, WID)
             try:
@@ -1254,7 +1255,7 @@ def test_resolve_thread_worker_error_is_sent_as_a_failed_event_with_the_message(
 
 def test_resolve_thread_render_failure_is_failed_not_done(monkeypatch):
     buf = _resolve_thread_failure(monkeypatch, lambda *a, **k: {"thread_id": "T1"},
-                                  lambda self, d, meta, key, wid: (None, "gate rejected"))
+                                  lambda daemon, d, meta, key, wid: (None, "gate rejected"))
     assert "page re-render failed: gate rejected" in buf and '"status": "done"' not in buf
 
 
@@ -1658,3 +1659,53 @@ def test_a_page_older_than_the_template_is_re_rendered_once_and_a_failed_render_
         assert meta["status"] == "done" and meta["rev"] == 2 and len(calls) == 2
         assert page.stat().st_mtime > old  # touched, so the next load does not retry
         assert cw_server._refresh_stale_page(None, "k", "w", d, meta, page) is meta and len(calls) == 2
+
+
+def test_resolve_thread_confines_the_worker_only_for_a_hosted_owner(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cw_server.cw_llm, "valid_agent", lambda agent: {"config_dir": "/cfg", "model": "sonnet"})
+    monkeypatch.setattr(cw_server.cw_llm, "hosted_confine_prefix",
+                        lambda d, ud, qid=None: ["bwrap", str(ud)])
+    monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread",
+                        lambda d, meta, config, tid, on_event=None, confine=None: seen.append(confine) or {"outcome": "none"})
+    with cw_testlib.temp_home() as home:
+        d = _resolve_thread_setup(home)
+        with running_daemon() as daemon:
+            for owner in (None, 7):
+                daemon.start_resolve_thread(KEY, WID, d, f"T{owner}", lambda m: ({"rev": 9}, None), owner=owner)
+                deadline = time.monotonic() + 5
+                while len(seen) < (1 if owner is None else 2) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+    assert seen == [None, ["bwrap", str(d / "users" / "_resolve")]]  # never a reviewer's own drafts
+
+
+def test_resolve_thread_tells_every_waiting_reviewer_it_is_done(monkeypatch):
+    release, events = threading.Event(), []
+    monkeypatch.setattr(cw_server.cw_llm, "hosted_confine_prefix", lambda d, ud, qid=None: [])
+    monkeypatch.setattr(cw_server.cw_run, "resolve_one_thread",
+                        lambda *a, **k: release.wait(5) and {"outcome": "none"})
+    with cw_testlib.temp_home() as home:
+        d = _resolve_thread_setup(home)
+        with running_daemon() as daemon:
+            monkeypatch.setattr(daemon.hub, "emit", lambda key, wid, ev, data, owner=None: events.append((ev, data, owner)))
+            for owner in (7, 8):
+                daemon.start_resolve_thread(KEY, WID, d, "T1", lambda m: ({"rev": 9}, None), owner=owner)
+            release.set()
+            done = lambda: {o for ev, data, o in events if data.get("status") == "done"}  # noqa: E731
+            deadline = time.monotonic() + 5
+            while done() != {7, 8} and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert done() == {7, 8}
+
+
+def test_negative_content_length_is_rejected_without_reading_the_body():
+    with cw_testlib.temp_home() as home:
+        _make_walkthrough(home)
+        with running_daemon() as daemon, socket.create_connection(("127.0.0.1", daemon.port), timeout=5) as sock:
+            sock.sendall(f"PUT /api/walkthrough/{KEY}/{WID}/notes HTTP/1.1\r\nHost: 127.0.0.1:{daemon.port}\r\n"
+                         f"X-CW-Token: {daemon.token}\r\nContent-Length: -1\r\n\r\n".encode())
+            assert sock.recv(100).startswith(b"HTTP/1.1 400")
+
+
+def test_a_stalled_client_is_timed_out():
+    assert 0 < cw_server._Handler.timeout <= 120
