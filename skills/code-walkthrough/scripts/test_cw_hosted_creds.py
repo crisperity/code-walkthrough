@@ -263,8 +263,10 @@ def test_hosted_claude_runs_only_on_the_servers_own_credential(hosted_home, monk
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "tok")
     for k in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_PROFILE"):
         monkeypatch.setenv(k, "1")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.test")
     env = cw_llm.claude_env(profile)
     assert env["CLAUDE_CONFIG_DIR"] == str(hosted_home / "claude-hosted")
+    assert env["ANTHROPIC_BASE_URL"] == "https://gateway.test"
     assert not [k for k in env if k.startswith("CLAUDE_CODE_USE_") or k in cw_llm._HOSTED_AUTH_DROP]
 
 
