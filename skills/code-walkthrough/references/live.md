@@ -45,7 +45,8 @@ never overwrites an existing one; paste a profile in instead.
  },
  "roles": {"analysis": "claude", "prose": "claude", "visuals": "claude", "ask": "claude", "escalate": "proxy"},
  "max_concurrency": 4, "timeout_s": 300, "max_conversation_tokens": 200000,
- "small_diff_lines": 1500, "batch_max_lines": 400,
+ "small_diff_lines": 1500, "batch_max_lines": 400, "batch_max_count": 8,
+ "batch_max_tokens": 32000, "visual_workers": 0, "initial_visual_groups": 0,
  "trust": {"repos": ["owner/name"], "orgs": ["owner"]},
  "repos": {"owner/name": "/abs/path/to/existing/clone"}}
 ```
@@ -54,7 +55,7 @@ A profile's `kind` is `openai` (the default; needs `base_url` and `model`) or `c
 (needs only `model`, an alias or full name passed straight to `claude -p --model`). `timeout_s`
 bounds each profile's call either way, HTTP request or claude process; `max_conversation_tokens`
 and `price_per_mtok` apply to the openai kind only. `roles.escalate` is optional and falls back to
-`roles.prose`; it is the fresh retry a batch gets after failing its fragment gate twice.
+`roles.prose`; it is the fresh retry a batch gets after exhausting its fragment retries.
 `roles.visuals` is optional and falls back to `roles.prose`, so a stronger model can be mapped to the
 pictures alone; its usage is booked under the "visuals" role.
 `roles.glossary` is optional and falls back to `roles.prose`, with the model set to `haiku` when that
@@ -67,6 +68,76 @@ turns a usage total into `cost_usd`; no price table ships, since one would go st
 `trust.repos` and `trust.orgs` (both default to empty, matched case-insensitively) say where Full
 access may be offered (`trust.repos` also lets a repo clone without asking), see "Full access" and "Repos without a
 local clone". `repos` maps `owner/name` to an existing absolute directory and wins over the cache.
+
+Large builds schedule the longest batches first. The live splitter targets two rounds
+of analysis, up to `batch_max_count` batches (default 8). Setting it to zero disables
+automatic line-budget increases. To fit whole files it can raise the calculated line
+budget by up to 25%. The splitter also estimates tokens from UTF-8 bytes and the number
+of files and hunks. `batch_max_tokens` sets a soft packing limit (zero disables it).
+Files stay whole even if one exceeds the budget. Token and character limits can produce extra batches. `max_concurrency` limits provider calls
+across builds. Set `visual_workers` below that limit to reserve capacity during large
+visual passes. Zero uses the global limit. Restart the daemon after changing these limits.
+
+For a cost-conscious large build, start with `max_concurrency` 4, `batch_max_count` 8,
+`visual_workers` 0 and `initial_visual_groups` 3. Try eight concurrent calls if queue
+time dominates and the provider has spare capacity. HTTP 429 responses
+pause the affected endpoint/model/key environment variable combination, halve its concurrency
+and restore one slot after two healthy rounds. Other models can still use the global limit.
+Calls record the current HTTP limit in `jobs[].calls[].limit`.
+
+For a `claude-code` profile, optionally set `"effort": "medium"` (also `low` or
+`high`) to pin the CLI effort on supported models. Omit it to keep the CLI default.
+Changing effort invalidates reuse for the affected generation steps. Compare the
+same changes with a fresh build for each setting. Check output quality, total tokens,
+rate limits and elapsed time before switching the daemon.
+
+On HTTP endpoints that support it, set `"max_completion_tokens": 8192` inside the
+model profile to cap each response. This is opt-in because endpoint support and
+reasoning token requirements vary. The tool loop counts truncated usage, discards
+the incomplete response and requests a shorter answer once. Repeated truncation
+ends that conversation. Raise the cap for models that need more output space.
+
+When only identifier checks fail, the worker sends the rejected hunks and candidate
+identifiers for repair and checks the merged batch again. After cancellation, unchanged
+files from passing batches can be reused across different batch boundaries if the
+model and prompt keys still match.
+
+For timing, inspect `meta.json` in the walkthrough directory. Steps include `duration_ms`.
+Each `jobs` record includes the model, elapsed milliseconds, attempt count and individual
+calls with queue time, provider time, HTTP status when applicable, token counts and cache
+usage when reported. Check `estimated` before using token counts for billing.
+`backoff_ms` records the planned retry delay for retryable HTTP errors.
+
+The daemon logs `cw_build` and `cw_step` for lifecycle events, `cw_lock` for
+symbol analysis lock waits and `cw_validation` for rejection categories and retry
+decisions. These events omit prompts, validator text and diff content. Join
+`cw_job` summaries to individual `cw_call` records by walkthrough ID and `job_id`.
+Calls are logged when the job ends. Use `started_ms` for the provider start time.
+A Claude CLI invocation may include multiple HTTP requests. The CLI reports
+`num_turns` and `duration_api_ms` when available. A null `effort` means no explicit
+override. For HTTP profiles check `tool_calls`, `truncated` and status codes.
+Compare the build's `elapsed_ms` with the longest jobs. Summing overlapping
+durations overstates the time the user waited.
+
+Each walkthrough keeps its last 100 background runs in `build-history/`, one
+owner-readable JSON file per `build_id`. A record includes status, timings, usage
+for that run, and events for settings, model calls, steps and validation. Successful
+runs also report counts of files, hunks, notes, groups and visuals when available.
+These counts measure coverage, not accuracy. Missing pricing yields a null cost.
+The history omits prompts, source text and provider responses. It is saved when
+the worker exits normally or handles a failure. A hard process kill can leave only logs.
+
+For a comparison, run this from the walkthrough directory.
+
+```sh
+jq -c '{build_id,version,status,pr_mode,fresh,retry,refresh,
+        plan:([.events[] | select(.event=="plan")][0].mode),
+        total_ms,elapsed_ms,usage,coverage}' build-history/*.json
+```
+
+`fresh` means the caller explicitly disabled reuse. A first build can also be
+full with `fresh=false`. Separate same-head PR refreshes, retries and incremental
+builds from full builds. Provider cache reads can occur even on fresh builds.
 
 ## Index, switcher, installing as an app
 
@@ -127,13 +198,30 @@ holds copies of `analysis.json` and `raw.diff` the agent may read.
 
 Step `visuals` runs after the analysis and the background steps, authors the PR picture and one
 picture per group into `visuals.json`, and never fails the run: on error the step is marked
-`failed` and the page has no pictures. It skips when `visuals.json` already exists. All picture calls
-send the same system text and tools, and the first runs alone so the others can reuse its prompt cache.
+`failed` and the page has no pictures. It skips when `visuals.json` already exists. Small builds warm the shared prompt cache with the first call.
+Large builds queue the overview first and run groups, concepts and overview concurrently.
+Each group gets its own files and notes. Group and concept jobs use the supplied context
+without requesting more files. `initial_visual_groups` limits new group pictures to the
+first N groups on large builds. Zero keeps all eligible groups (the default).
+To fill gaps in a finished, idle walkthrough and render it again, run
+`python3 scripts/cw_run.py visuals --dir <dir> --remaining`. This revalidates existing
+pictures and skips accepted work. It does not rerun file analysis or post to GitHub. The renderer creates before-and-after cards from validated concept text.
+The live page publishes prose first and adds pictures as they pass validation.
+Find file searches paths and roles. Next unchecked jumps to an unmarked group.
 Step `glossary` runs in parallel with `visuals`, picks up to 12 terms of the page text into
 `glossary.json` (hover definitions on every prose block, merged with a reply's own terms) and is
 failure-isolated the same way.
 `python3 scripts/cw_run.py visuals --dir <dir> --force` re-runs it, then `pipeline.py render`
 rebuilds the page. What a picture may contain: `references/graphs.md`.
+
+If validation fails, the worker can remove identical duplicate attributes, convert
+legacy grid gap properties, derive an SVG viewBox from numeric dimensions or reuse
+a single SVG title as its accessible label. For undefined marker IDs and unknown
+graph endpoints, a separate request can select existing IDs using just the broken
+references and candidates. This replaces the second full attempt and has a 45-second
+provider timeout or the configured timeout, whichever is shorter. The whole visual
+must pass the same validator. A failed patch leaves one full retry. Look for
+`cw_repair` events with `method` set to `local` or `patch` and the `accepted` flag.
 
 When the code index returns no language, the same step also asks the model for the call edges of
 the diff and writes them to `symdelta.model.json`; see `references/graphs.md`.

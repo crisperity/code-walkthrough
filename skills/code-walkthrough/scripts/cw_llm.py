@@ -57,12 +57,56 @@ _CLAUDE_FLAGGED_REMEDY = (
 
 _semaphore_lock = threading.Lock()
 _semaphore = threading.BoundedSemaphore(4)
+_max_slots = 4
+_windows = {}
+
+
+class _ProviderWindow:
+    """Reduce pressure after HTTP throttling, then probe one slot at a time."""
+    def __init__(self, maximum):
+        self.maximum = self.limit = maximum
+        self.active = self.successes = 0
+        self.ready = threading.Condition()
+        self.until = 0
+
+    def enter(self, stop):
+        with self.ready:
+            while self.active >= self.limit or time.monotonic() < self.until:
+                if stop and stop():
+                    raise LLMError("superseded", kind="cancelled")
+                self.ready.wait(0.25)
+            self.active += 1
+
+    def leave(self, status, delay):
+        with self.ready:
+            self.active -= 1
+            if status == 429:
+                if time.monotonic() >= self.until:
+                    self.limit = max(1, self.limit // 2)
+                self.until = max(self.until, time.monotonic() + delay)
+                self.successes = 0
+            elif status == 200 and self.limit < self.maximum and time.monotonic() >= self.until:
+                self.successes += 1
+                if self.successes >= 2 * self.limit:
+                    self.limit += 1
+                    self.successes = 0
+            self.ready.notify_all()
+
+
+def _provider_window(profile):
+    key = (profile["base_url"].rstrip("/"), profile["model"], profile.get("api_key_env"))
+    with _semaphore_lock:
+        if key not in _windows:
+            _windows[key] = _ProviderWindow(_max_slots)
+        return _windows[key]
 
 
 def configure(max_concurrency):
     """Replace the module semaphore. Call before any chat()."""
-    global _semaphore
+    global _semaphore, _max_slots
     with _semaphore_lock:
+        _max_slots = max_concurrency
+        _windows.clear()
         _semaphore = threading.BoundedSemaphore(max_concurrency)
 
 
@@ -97,14 +141,14 @@ def _expand_env(value):
 
 
 def _retry_sleep(headers, attempt):
-    retry_after = headers.get("Retry-After")
+    retry_after = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
     if retry_after is not None:
         try:
             seconds = int(retry_after)
         except ValueError:
             seconds = None
         if seconds is not None:
-            return min(seconds, RETRY_AFTER_MAX_S)
+            return max(0, min(seconds, RETRY_AFTER_MAX_S))
     return BACKOFF_S[attempt]
 
 
@@ -146,6 +190,8 @@ def _finish(status, raw, profile, body):
         "tool_calls": message_raw.get("tool_calls"),
     }
 
+    if choices[0].get("finish_reason") == "length":
+        message["truncated"] = True
     usage_raw = parsed.get("usage")
     if usage_raw:
         usage = {
@@ -153,6 +199,9 @@ def _finish(status, raw, profile, body):
             "completion_tokens": usage_raw.get("completion_tokens", 0),
             "estimated": False,
         }
+        cached = (usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if isinstance(cached, int) and 0 <= cached <= usage["prompt_tokens"]:
+            usage["cache_read"] = cached
     else:
         # ponytail: chars/4 estimate, not a real tokenizer; upgrade if accuracy on
         # usage-omitting providers matters.
@@ -162,6 +211,38 @@ def _finish(status, raw, profile, body):
             "estimated": True,
         }
     return message, usage
+
+
+def _acquire(profile):
+    sem = _current_semaphore()
+    start = time.monotonic()
+    stop = profile.get("_cancelled")
+    if stop:
+        while not stop():
+            if sem.acquire(timeout=0.25):
+                if not stop():
+                    break
+                sem.release()
+        else:
+            raise LLMError("superseded", kind="cancelled")
+    else:
+        sem.acquire()
+    now = time.monotonic()
+    if "_timings" in profile:
+        profile["_timings"].append({"queue_ms": round((now-start)*1000),
+                                    "started_ms": time.time_ns() // 1_000_000})
+    return sem, now
+
+
+def _release(profile, sem, start, status=None):
+    sem.release()
+    if "_timings" in profile:
+        row = profile["_timings"][-1]
+        row["duration_ms"] = round((time.monotonic()-start)*1000)
+        if status:
+            row["http"] = status
+        if sys.exc_info()[1]:
+            row["error"] = getattr(sys.exc_info()[1], "kind", "error")
 
 
 def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=None):
@@ -186,13 +267,23 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
         headers[key] = _expand_env(value)
 
     body = {"model": profile["model"], "messages": messages}
+    if profile.get("max_completion_tokens"):
+        body["max_completion_tokens"] = profile["max_completion_tokens"]
     if tools is not None:
         body["tools"] = tools
     payload = json.dumps(body).encode()
 
+    window = _provider_window(profile)
     for attempt in range(ATTEMPTS):
-        sem = _current_semaphore()
-        sem.acquire()
+        queued = time.monotonic()
+        window.enter(profile.get("_cancelled"))
+        try:
+            sem, started = _acquire(profile)
+        except BaseException:
+            window.leave(None, 0)
+            raise
+        if "_timings" in profile:
+            profile["_timings"][-1].update(queue_ms=round((started-queued)*1000), limit=window.limit)
         status = None
         raw = b""
         resp_headers = {}
@@ -222,7 +313,9 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
         except ConnectionRefusedError as e:
             raise LLMError(str(e), kind="connect", remedy=f"nothing listening at {base_url}") from e
         finally:
-            sem.release()
+            _release(profile, sem, started, status)
+            delay = _retry_sleep(resp_headers, min(attempt, len(BACKOFF_S)-1)) if status == 429 else 0
+            window.leave(status, delay)
 
         if status not in _RETRY_STATUSES:
             return _finish(status, raw, profile, body)
@@ -231,7 +324,17 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
             kind = "rate" if status == 429 else "server"
             raise LLMError(f"HTTP {status} from {base_url} after {ATTEMPTS} attempts", kind=kind, status=status)
 
-        time.sleep(_retry_sleep(resp_headers, attempt))
+        delay = _retry_sleep(resp_headers, attempt)
+        if "_timings" in profile:
+            profile["_timings"][-1]["backoff_ms"] = round(delay * 1000)
+        stop = profile.get("_cancelled")
+        while stop and delay > 0:
+            if stop():
+                raise LLMError("superseded", kind="cancelled")
+            time.sleep(min(delay, 0.25))
+            delay -= 0.25
+        if not stop:
+            time.sleep(delay)
 
     raise AssertionError("unreachable")  # pragma: no cover
 
@@ -335,14 +438,19 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
         f"--model={profile['model']}", "--output-format", "json",
         f"--system-prompt-file={system_file}",
     ]
+    if profile.get("effort"):
+        argv.append(f"--effort={profile['effort']}")
     if schema:
         argv.append(f"--json-schema={json.dumps(schema)}")
     if confine:
         cut = len(confine) - (confine[-1] == "--")
         argv = confine[:cut] + ["--ro-bind", system_file, system_file] + confine[cut:] + argv
 
-    sem = _current_semaphore()
-    sem.acquire()
+    try:
+        sem, started = _acquire(profile)
+    except BaseException:
+        os.unlink(system_file)
+        raise
     try:
         try:
             proc = subprocess.Popen(
@@ -353,20 +461,47 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
             raise LLMError(
                 "claude not on PATH", kind="config", remedy=_CLAUDE_NOT_ON_PATH_REMEDY,
             ) from e
-        try:
-            out, err = proc.communicate(input=prompt, timeout=timeout)
-        except subprocess.TimeoutExpired as e:
+        # Keep a single writer for stdin. Retrying communicate after a timeout
+        # can strand a partially written prompt when the CLI starts reading late.
+        stop = profile.get("_cancelled")
+        finished = threading.Event()
+        cancelled = False
+
+        def kill():
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+        def watch():
+            nonlocal cancelled
+            while not finished.wait(0.25):
+                # Descendants may still hold the pipes after the CLI exits.
+                if stop() and not finished.is_set():
+                    cancelled = True
+                    kill()
+                    return
+
+        if stop:
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
+        try:
+            out, err = proc.communicate(input=prompt, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            kill()
             proc.communicate()
             raise LLMError(
                 "claude process timed out", kind="timeout",
                 remedy="raise timeout_s in config.json",
             ) from e
+        finally:
+            finished.set()
+            if stop:
+                watcher.join()
+        if cancelled:
+            raise LLMError("superseded", kind="cancelled")
     finally:
-        sem.release()
+        _release(profile, sem, started)
         os.unlink(system_file)
 
     try:
@@ -377,6 +512,11 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
         raise error from e
 
     usage = claude_usage(parsed)
+    if "_timings" in profile:
+        row = profile["_timings"][-1]
+        for field in ("num_turns", "duration_api_ms"):
+            if isinstance(parsed.get(field), int):
+                row[field] = parsed[field]
 
     if parsed.get("is_error") or proc.returncode != 0:
         kind, remedy = _classify_claude_error(parsed, err, profile)
@@ -983,15 +1123,18 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
             on_usage=on_usage, cwd=cwd, confine=confine,
         )
     total_tokens = 0
+    retried_length = False
     for _round in range(max_rounds):
         sent = messages
         if profile.get("server_instructions"):
             sent = [{**messages[0], "content": _with_instructions(profile, messages[0]["content"])}, *messages[1:]]
         message, usage = chat(profile, sent, tools, timeout=timeout)
+        if profile.get("_timings"):
+            row = profile["_timings"][-1]
+            row["tool_calls"] = len(message.get("tool_calls") or [])
+            row["truncated"] = bool(message.get("truncated"))
         if on_usage:
             on_usage(usage)
-        messages.append(message)
-
         total_tokens += usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
         if total_tokens > max_tokens:
             raise LLMError(
@@ -999,6 +1142,16 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
                 remedy="raise max_conversation_tokens in config.json",
             )
 
+        # A partial tool call cannot be executed. Never send the oversized response back.
+        if message.get("truncated"):
+            if retried_length:
+                raise LLMError("model output truncated twice", kind="tokens",
+                               remedy="reduce batch size or raise max_completion_tokens")
+            retried_length = True
+            messages.append({"role": "user", "content": "Output was truncated. Submit a complete, concise "
+                             "tool call with short descriptions and no repetition."})
+            continue
+        messages.append(message)
         tool_calls = message.get("tool_calls")
         if not tool_calls:
             if nudge is None:

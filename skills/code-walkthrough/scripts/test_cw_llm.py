@@ -109,15 +109,16 @@ def test_retry_after_sleep_holds_no_semaphore_slot(monkeypatch):
     cw_llm.configure(1)
     try:
         script = {
-            "a": [cw_testlib.http_error(429, headers={"Retry-After": "2"}), cw_testlib.tool_call("ping", {})],
+            "a": [cw_testlib.http_error(429, headers={"retry-after": "2"}), cw_testlib.tool_call("ping", {})],
             "b": [cw_testlib.delayed(0.2, cw_testlib.tool_call("ping", {}))],
         }
         with cw_testlib.StubLLM(script) as stub:
             results = {}
+            timings = {"a": [], "b": []}
 
             def run(name):
                 start = time.time()
-                cw_llm.chat(stub.profile(name), [{"role": "user", "content": "hi"}], PING_TOOLS)
+                cw_llm.chat(stub.profile(name, _timings=timings[name]), [{"role": "user", "content": "hi"}], PING_TOOLS)
                 results[name] = time.time() - start
 
             ta = threading.Thread(target=run, args=("a",))
@@ -128,6 +129,7 @@ def test_retry_after_sleep_holds_no_semaphore_slot(monkeypatch):
             ta.join(timeout=10)
             tb.join(timeout=10)
 
+            assert timings["a"][0]["backoff_ms"] == 500
             assert results["a"] >= 0.5, results
             assert results["b"] < results["a"], results
     finally:
@@ -242,9 +244,11 @@ def test_claude_call_large_prompt_survives_stdin():
     cw_testlib.require_posix()
     with cw_testlib.temp_home() as tmp:
         script = {"sonnet": [cw_testlib.claude_result(result="ok")]}
+        script["sonnet"][0]["_cw_read_delay"] = 1.2
         with cw_testlib.fake_claude(tmp, script) as fc:
             big = "x" * 200_000
-            cw_llm.claude_call({"model": "sonnet"}, "sys", big, cwd=Path(tmp), tools="")
+            cw_llm.claude_call({"model": "sonnet", "_cancelled": lambda: False}, "sys", big,
+                               cwd=Path(tmp), tools="", timeout=5)
             assert fc.log()[-1]["stdin"] == big
 
 
@@ -355,10 +359,13 @@ def test_claude_call_usage_mapping_and_cost_none():
     with cw_testlib.temp_home() as tmp:
         usage = {"input_tokens": 10, "output_tokens": 5,
                   "cache_creation_input_tokens": 2, "cache_read_input_tokens": 3}
-        script = {"sonnet": [cw_testlib.claude_result(result="ok", usage=usage)]}
-        with cw_testlib.fake_claude(tmp, script):
-            profile = {"model": "sonnet"}
+        script = {"sonnet": [cw_testlib.claude_result(result="ok", usage=usage, num_turns=4, duration_api_ms=23)]}
+        with cw_testlib.fake_claude(tmp, script) as fc:
+            profile = {"model": "sonnet", "effort": "medium", "_timings": []}
             _out, got = cw_llm.claude_call(profile, "sys", "go", cwd=Path(tmp), tools="")
+            assert "--effort=medium" in fc.log()[-1]["argv"]
+            row, = profile["_timings"]
+            assert row["num_turns"] == 4 and row["duration_api_ms"] == 23
             assert got == {"prompt_tokens": 15, "completion_tokens": 5, "cache_read": 3, "cache_write": 2,
                            "cost_usd": 0.01, "estimated": False}
             assert cw_llm.cost_usd(profile, got) == 0.01  # no price configured: what claude reported
@@ -430,6 +437,21 @@ def test_claude_call_timeout_kills_the_process_group():
             pid = fc.child_pid()
             assert pid, "the fake never spawned its child"
             _assert_dies(pid)
+
+
+@pytest.mark.parametrize("exit_parent", [False, True])
+def test_superseded_claude_call_stops_the_process_group(exit_parent):
+    cw_testlib.require_posix()
+    with cw_testlib.temp_home() as tmp:
+        script = {"sonnet": [cw_testlib.claude_delayed(
+            10, cw_testlib.claude_result(result="late"), spawn_child=True)]}
+        script["sonnet"][0]["_cw_exit_parent"] = exit_parent
+        with cw_testlib.fake_claude(tmp, script) as fc:
+            profile = {"model": "sonnet", "_cancelled": lambda: bool(fc.child_pid())}
+            error = _expect_llm_error(lambda: cw_llm.claude_call(
+                profile, "sys", "go", cwd=Path(tmp), tools="", timeout=5))
+            assert error.kind == "cancelled"
+            _assert_dies(fc.child_pid())
 
 
 def test_claude_call_concurrency_configure_one_serializes_calls():
@@ -880,3 +902,44 @@ def test_hosted_confine_prefix_argv_binds_only_the_users_own_config_dir(tmp_path
         "the store root is never bound"
     rw = {src for flag, src in binds if flag == "--bind"}
     assert rw == {str(d / "users" / "1" / "claude")}
+
+def test_superseded_job_never_reaches_provider():
+    with cw_testlib.StubLLM({}) as stub:
+        profile = {**stub.profile("m"), "_cancelled": lambda: True}
+        error = _expect_llm_error(lambda: cw_llm.chat(profile, [{"role": "user", "content": "hi"}]))
+        assert error.kind == "cancelled" and not stub.requests
+
+
+def test_provider_window_throttles_and_recovers(monkeypatch):
+    clock = [10]
+    monkeypatch.setattr(cw_llm.time, "monotonic", lambda: clock[0])
+    window = cw_llm._ProviderWindow(8)
+    for _ in range(2):
+        window.enter(None)
+    for _ in range(2):
+        window.leave(429, 5)
+    assert window.limit == 4
+    with pytest.raises(cw_llm.LLMError, match="superseded"):
+        window.enter(lambda: True)
+    clock[0] += 5
+    for _ in range(8):
+        window.enter(None)
+        window.leave(200, 0)
+    assert window.limit == 5 and window.active == 0
+
+
+def test_output_limit_counts_truncated_usage_without_replaying_or_executing_partial_calls():
+    cut = cw_testlib.tool_call("ping", {"text": "oversized"})
+    cut["choices"][0]["finish_reason"] = "length"
+    usage = []
+    with cw_testlib.StubLLM({"m": [cut, cw_testlib.tool_call("ping", {"text": "ok"})]}) as stub:
+        result = cw_llm.run_tools(stub.profile("m", max_completion_tokens=8192),
+                                  [{"role": "user", "content": "hello"}], PING_TOOLS,
+                                  {"ping": lambda args: cw_llm.Done(args["text"])}, on_usage=usage.append)
+        assert result == "ok" and len(usage) == 2
+        assert all(req["max_completion_tokens"] == 8192 for req in stub.requests)
+        assert "oversized" not in json.dumps(stub.requests[1])
+    with cw_testlib.StubLLM({"m": [cut]}) as stub:
+        with pytest.raises(cw_llm.LLMError, match="truncated twice"):
+            cw_llm.run_tools(stub.profile("m"), [], PING_TOOLS, {})
+        assert stub.count("m") == 2 and "max_completion_tokens" not in stub.requests[0]

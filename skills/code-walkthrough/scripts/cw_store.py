@@ -87,6 +87,10 @@ DEFAULTS = {
     "max_conversation_tokens": 200000,
     "small_diff_lines": 1500,
     "batch_max_lines": 400,
+    "batch_max_count": 8,
+    "visual_workers": 0,  # inherit the global model limit
+    "initial_visual_groups": 0,  # all eligible groups unless explicitly staged
+    "batch_max_tokens": 32000,
     "batch_max_chars": 120000,
     "trust": {"repos": [], "orgs": []},
     "repos": {},
@@ -418,6 +422,8 @@ def role_profile(config, role, agent=None):
             remedy=f"fix profiles.{name} in {config_path()}",
         )
     if kind == "claude-code":
+        if profile.get("effort") not in (None, "low", "medium", "high"):
+            raise CWError(f"invalid Claude effort for profile {name!r}: use low, medium or high")
         model = profile["model"]
         if agent:
             model, profile = agent["model"], {**profile, "config_dir": agent["config_dir"]}

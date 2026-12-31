@@ -21,13 +21,16 @@ Stdlib only except for shelling out to `git` and the tree-sitter grammars loaded
 
 import argparse
 import ast
+import contextlib
 import functools
 import glob
 import importlib
 import json
+import locale
 import os
 import posixpath
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -59,6 +62,35 @@ def git_show(repo, ref, path):
     if result.returncode != 0:
         return None
     return result.stdout
+
+
+@contextlib.contextmanager
+def batch_reader(repo):
+    """Stream one blob at a time through a single Git process for the whole diff."""
+    with subprocess.Popen(["git", "-C", repo, "cat-file", "--batch"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as git:
+        def read(ref, path):
+            spec = f"{ref}:{path}"
+            if "\n" in spec or "\r" in spec:
+                return git_show(repo, ref, path)
+            git.stdin.write(os.fsencode(spec) + b"\n")
+            git.stdin.flush()
+            header = git.stdout.readline()
+            if header.endswith(b" missing\n"):
+                return None
+            fields = header.split()
+            if len(fields) != 3 or not fields[2].isdigit():
+                raise RuntimeError("unexpected git cat-file response")
+            data = git.stdout.read(int(fields[2]))
+            if git.stdout.read(1) != b"\n":
+                raise RuntimeError("truncated git cat-file response")
+            if fields[1] != b"blob":
+                return git_show(repo, ref, path)
+            # Match subprocess.run(text=True, errors="replace") in run_git.
+            return data.decode(encoding, errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+        encoding = locale.getpreferredencoding(False)
+        yield read
 
 
 # Extension -> (tree_sitter_<module> suffix, language_<variant> suffix or None for a bare
@@ -379,11 +411,11 @@ def _cc_python(content):
     return out
 
 
-def complexity_at(repo, ref, path):
+def complexity_at(repo, ref, path, *, reader=None):
     """({name: {"cc", "lines", "depth"}}, status) for one file at one ref. status is "ok",
     "absent" when the ref does not have the file, or "unsupported" when it has it but nothing
     here can read it."""
-    content = git_show(repo, ref, path)
+    content = reader(ref, path) if reader else git_show(repo, ref, path)
     if content is None:
         return {}, "absent"
     if is_noise_file(path):
@@ -412,7 +444,7 @@ def _touched(entry, hunk_ranges):
     return any(h_start <= end and h_end >= start for h_start, h_end in hunk_ranges)
 
 
-def analyse(repo, base, head, paths, hunk_ranges=None, diff_text=None):
+def analyse(repo, base, head, paths, hunk_ranges=None, diff_text=None, *, reader=None):
     """Per-file, per-function complexity between two refs.
 
     `hunk_ranges` maps a path to its new-side hunk line spans. Without it every function counts
@@ -434,9 +466,10 @@ def analyse(repo, base, head, paths, hunk_ranges=None, diff_text=None):
     hunk_ranges = hunk_ranges or {}
     renamed_from = {new: old for old, new in rename_map(diff_text or "").items()}
     computed, unsupported = {}, []
+    measure = functools.partial(complexity_at, reader=reader) if reader else complexity_at
     for path in sorted(paths):
-        before, before_status = complexity_at(repo, base, renamed_from.get(path, path))
-        after, after_status = complexity_at(repo, head, path)
+        before, before_status = measure(repo, base, renamed_from.get(path, path))
+        after, after_status = measure(repo, head, path)
         if before_status == "absent" and after_status == "absent":
             continue
         if "unsupported" in (before_status, after_status):
@@ -548,7 +581,9 @@ def main():
     ranges = {path: [line_range(h["prefix"]) for h in entry["hunks"] if line_range(h["prefix"])]
               for path, entry in diff_files.items()}
     base = resolve_base(args.repo, args.base, args.head)
-    json.dump(analyse(args.repo, base, args.head, order, ranges, diff_text), sys.stdout, indent=1)
+    with batch_reader(args.repo) as reader:
+        result = analyse(args.repo, base, args.head, order, ranges, diff_text, reader=reader)
+    json.dump(result, sys.stdout, indent=1)
     sys.stdout.write("\n")
     return 0
 

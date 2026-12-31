@@ -450,6 +450,14 @@ def _cap(problems):
     return problems[:MAX_PROBLEMS] + [f"... and {len(problems) - MAX_PROBLEMS} more"]
 
 
+def _emit_tree(builder, prefix):
+    em = _Emit(prefix)
+    em.problems.extend(dict.fromkeys(builder.errs))
+    out = "".join(em.element(k, None) if isinstance(k, _Node) else _html.escape(k, quote=False)
+                  for k in builder.root.kids)
+    return em, out
+
+
 def sanitize_fragment(html, prefix="cwv0-", max_bytes=PR_MAX):
     """Returns (clean_html | None, problems). None whenever any problem exists."""
     if not isinstance(html, str):
@@ -463,10 +471,7 @@ def sanitize_fragment(html, prefix="cwv0-", max_bytes=PR_MAX):
         b = _Builder()
         b.feed(html)
         b.close()
-        em = _Emit(prefix)
-        em.problems.extend(dict.fromkeys(b.errs))
-        out = "".join(
-            em.element(k, None) if not isinstance(k, str) else _html.escape(k, quote=False) for k in b.root.kids)
+        em, out = _emit_tree(b, prefix)
         for name, ref in em.refs:
             if ref not in em.defined:
                 em.bad(f"{name} references marker {ref!r}, which this fragment does not define")
@@ -831,6 +836,126 @@ def check_visuals(raw, n_groups, ctx=None):
         if out:
             clean["groups"][idx] = out
     return clean, problems
+
+
+def _normalize_picture(node):
+    """Only unambiguous rewrites on the parsed tree. The emitter still checks every attribute."""
+    attrs = list(dict.fromkeys(node.attrs))
+    for i, (name, value) in enumerate(attrs):
+        if name == "style" and value:
+            attrs[i] = (name, re.sub(r"(^|;)\s*grid-((?:row-|column-)?gap)\s*:", r"\1\2:", value, flags=re.I))
+    if node.tag == "svg":
+        a = dict(attrs)
+        if "viewbox" not in a:
+            w, h = (a.get(k) or "" for k in ("width", "height"))
+            if all(_NUM.fullmatch(v) and 1 <= float(v) <= 2000 for v in (w, h)):
+                attrs.append(("viewbox", f"0 0 {w} {h}"))
+        if "aria-hidden" not in a and a.get("role", "img") == "img":
+            titles = [k for k in node.kids if isinstance(k, _Node) and k.tag == "title"]
+            if "aria-label" not in a and len(titles) == 1 and all(isinstance(t, str) for t in titles[0].kids):
+                label = "".join(titles[0].kids).strip()
+                if label:
+                    attrs.append(("aria-label", label))
+            if "role" not in a and dict(attrs).get("aria-label"):
+                attrs.append(("role", "img"))
+    node.attrs = attrs
+    for kid in node.kids:
+        if isinstance(kid, _Node):
+            _normalize_picture(kid)
+
+
+def _repair_picture(raw, prefix, cap, choose):
+    if not isinstance(raw, str) or len(raw.encode("utf-8", "replace")) > cap:
+        return None
+    builder = _Builder()
+    try:
+        builder.feed(raw)
+        builder.close()
+        if builder.errs:
+            return None
+        _normalize_picture(builder.root)
+        em, out = _emit_tree(builder, prefix)
+    except Exception:
+        # Keep the original validator failure and let the normal retry handle it.
+        return None
+    if em.problems:
+        return None
+    missing = sorted({ref for _, ref in em.refs} - em.defined)
+    if missing:
+        if not em.defined or len(missing) > 8 or len(em.defined) > 32:
+            return None
+        choices = sorted(em.defined)
+        patch = choose({"undefined_markers": missing, "defined_markers": choices}, [choices] * len(missing))
+        if not patch:
+            return None
+        replacements = dict(zip(missing, patch))
+
+        def replace_refs(node):
+            for i, (name, value) in enumerate(node.attrs):
+                if name in _MARK:
+                    ref = em.bare_id(_URL_REF.fullmatch(value.strip()).group(1))
+                    if ref in replacements:
+                        node.attrs[i] = (name, f"url(#{replacements[ref]})")
+            for kid in node.kids:
+                if isinstance(kid, _Node):
+                    replace_refs(kid)
+
+        replace_refs(builder.root)
+        em, out = _emit_tree(builder, prefix)
+        if em.problems:
+            return None
+    return out
+
+
+def repair_visual(raw, problems, choose):
+    """Build a candidate for one scoped submission. Caller must revalidate before use."""
+    if any("could not parse the fragment" in p or "KB in total" in p for p in problems):
+        return None
+    graph = raw.get("overview")
+    if isinstance(graph, dict) and any(p.startswith("overview.edges[") for p in problems):
+        # Only replace unknown endpoints. Preserve all valid nodes, labels and edges.
+        if not all(p.startswith(("overview.edges[", "overview: needs at least")) for p in problems):
+            return None
+        nodes, edges = graph.get("nodes"), graph.get("edges")
+        if not isinstance(nodes, list) or not isinstance(edges, list) or len(edges) > 16:
+            return None
+        labels = {n["id"]: n.get("label") for n in nodes if isinstance(n, dict)
+                  and isinstance(n.get("id"), str) and _NODE_ID.fullmatch(n["id"])}
+        fixes, options = [], []
+        for i, edge in enumerate(edges):
+            if not isinstance(edge, dict):
+                return None
+            for key, other in (("from", "to"), ("to", "from")):
+                if isinstance(edge.get(key), str) and edge[key] in labels:
+                    continue
+                if not isinstance(edge.get(other), str) or edge[other] not in labels:
+                    return None
+                fixes.append((i, key))
+                options.append([k for k in labels if k != edge[other]])
+        if not fixes or len(fixes) > 8 or len(labels) < 2:
+            return None
+        patch = choose({"nodes": labels, "broken_edges": [{"field": k, "edge": edges[i]} for i, k in fixes]}, options)
+        if not patch:
+            return None
+        updated = list(edges)
+        for (i, key), value in zip(fixes, patch):
+            updated[i] = {**edges[i], key: value}
+        return {**raw, "overview": {**graph, "edges": updated}}
+    for field in ("groups", "concepts", "pr"):
+        items = [raw.get(field)] if field == "pr" else raw.get(field)
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            continue
+        item = items[0]
+        index = item.get("index", 0)
+        if not _is_int(index) or index < 0:
+            continue
+        prefix, cap = {"groups": (f"cwv{index + 1}-", GROUP_MAX), "concepts": (f"cwc{index}-", CONCEPT_MAX),
+                       "pr": ("cwv0-", PR_MAX)}[field]
+        html = _repair_picture(item.get("html"), prefix, cap, choose)
+        if html:
+            fixed = {**item, "html": html}
+            return {**raw, field: fixed if field == "pr" else [fixed]}
+    return None
 
 
 def symbol_digest(symdelta, complexity=None, max_symbols=150, max_edges=100):

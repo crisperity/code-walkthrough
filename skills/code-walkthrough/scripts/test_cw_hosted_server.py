@@ -612,6 +612,9 @@ def test_ci_build_accepts_and_starts_one_run(monkeypatch):
         assert jbody(r) == {"url": f"{PUBLIC}{PAGE}", "key": KEY, "id": WID, "status": "building",
                             "head_sha": H1, "queued": False}
         assert runner.started.wait(5) and pr["repos"] == [("o/r", True)]
+        timing = cw_store.read_meta(cw_store.walkthrough_dir(KEY, WID))["pending_timing"]
+        assert timing["ci"] and timing["received_ms"] > 0
+        assert min(timing[k] for k in ("resolve_ms", "start_lock_ms", "prepare_ms")) >= 0
         runner.gate.set()
         quiesce(daemon)
         assert runner.runs == [H1]
@@ -698,9 +701,29 @@ def test_two_pushes_mid_build_give_exactly_one_follow_up(monkeypatch):
             r = post(daemon, H2)
             assert r.status == 202 and jbody(r)["status"] == "queued" and jbody(r)["queued"] is True
         assert str(d) in daemon._ci_next
+        assert cw_store.read_json(d / "ci-next.json")["head"] == H2
         runner.gate.set()
         quiesce(daemon)
         assert runner.runs == [H1, H2] and cw_store.read_meta(d)["status"] == "done"
+        assert not (d / "ci-next.json").exists()
+
+
+def test_restart_recovers_claimed_ci_follow_up(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        pr["head"] = H2
+        d, _, _ = runner.prepare_walkthrough({"head": H2, "pr": 7})
+        cw_store.write_json(d / "ci-next.json", {"repo": "o/r", "pr": 7, "head": H2})
+        with monkeypatch.context() as patch:
+            patch.setattr(daemon, "start_run", lambda *args: None)  # crash immediately after claim
+            assert post(daemon, H2).status == 202
+        assert not (d / "ci-next.json").exists()
+        cw_store.update_meta(d, lambda m: m.update(status="interrupted"))
+        daemon.recover_ci()
+        assert runner.started.wait(5)
+        assert (d / "ci-active.json").exists()
+        runner.gate.set()
+        quiesce(daemon)
+        assert runner.runs == [H2] and not (d / "ci-active.json").exists()
 
 
 def test_same_head_mid_build_gives_no_follow_up(monkeypatch):
@@ -724,6 +747,23 @@ def test_follow_up_skips_a_head_that_is_already_built(monkeypatch):
         runner.gate.set()
         quiesce(daemon)
         assert runner.runs == [H1]
+
+
+def test_stale_ci_verification_keeps_newer_follow_up(monkeypatch):
+    with ci_daemon(monkeypatch) as (daemon, runner, pr, _home):
+        d, _, _ = runner.prepare_walkthrough({"head": H1, "pr": 7})
+        cw_store.update_meta(d, lambda m: m.update(status="done"))
+        pending = d / "ci-next.json"
+        cw_store.write_json(pending, {"repo": "o/r", "pr": 7, "head": H2})
+
+        def overlapping_push(repo, pr):
+            cw_store.write_json(pending, {"repo": repo, "pr": pr, "head": H3})
+            return {"head": H1}
+
+        monkeypatch.setattr(cw_server, "_ci_args", overlapping_push)
+        daemon.recover_ci()
+        quiesce(daemon)
+        assert cw_store.read_json(pending)["head"] == H3
 
 
 def test_failed_build_still_runs_the_follow_up(monkeypatch):
@@ -879,6 +919,8 @@ def test_ci_status_route(monkeypatch, owner_secret, ok):
         quiesce(daemon)
         assert jbody(call(daemon, "GET", path, headers=ok)) == {
             "url": f"{PUBLIC}{PAGE}", "status": "done", "head_sha": H2, "queued": False}
+        cw_store.update_meta(cw_store.walkthrough_dir(KEY, WID), lambda m: m.update(elapsed_ms=1234))
+        assert jbody(call(daemon, "GET", path, headers=ok))["elapsed_ms"] == 1234
 
 
 def test_ci_path_only_reads_github_with_the_bot_pat(monkeypatch, tmp_path):

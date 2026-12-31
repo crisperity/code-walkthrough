@@ -160,10 +160,12 @@ def test_scan_reads_meta_threads_and_managed(tmp_path, monkeypatch):
            "resolved_by": "bob" if i == 3 else None} for i in range(5)]
     put("r-aaaaaa", "pr-1-aaaa", {"repo": str(managed), "pr": 1, "title": "t"}, {"threads": th})
     put("l-bbbbbb", "pr-2-bbbb", {"repo": "/home/me/l"}, [th[0]])
-    put("n-cccccc", "pr-3-cccc", {})
+    put("n-cccccc", "pr-3-cccc", {"status": "building", "steps": {
+        "visuals": {"status": "running", "progress": {"done": 2, "total": 5}}}})
     (root / "junk" / "x").mkdir(parents=True)
     got = {e["id"]: e for e in cw_index.scan()}
     assert set(got) == {"pr-1-aaaa", "pr-2-bbbb", "pr-3-cccc"}
+    assert got["pr-3-cccc"]["progress"] == "Visuals 2/5"
     a = got["pr-1-aaaa"]
     assert a["thread_count"] == 5 and a["managed"] is True and a["title"] == "t"
     assert [t["path"] for t in a["threads_preview"]] == ["f4.go", "f3.go", "f2.go"]

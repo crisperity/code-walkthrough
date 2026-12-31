@@ -89,6 +89,7 @@
   .meta{color:var(--muted);font-size:13px;margin-top:1px;display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
   .st{font-size:13.5px;white-space:nowrap}
   .building .st::before,.live-dot::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent);margin-right:7px;vertical-align:1px}
+  .mobile-progress{display:none}
   .building .st{color:var(--text)}
   .failed .st{color:var(--red)}
   .done .st{color:var(--muted)}
@@ -149,6 +150,7 @@
     tr.row td{display:block;padding:0;border:0}
     tr.row td.c-main{grid-column:1;grid-row:1 / span 2}
     tr.row td.c-st{display:none}
+    .mobile-progress{display:block;color:var(--accent);font-size:13px}
     tr.row td.c-n{grid-column:2;grid-row:2;font-size:13px}
     tr.row td.c-when{grid-column:2;grid-row:1}
     tr.row.building td.c-when::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent);margin-right:7px;vertical-align:1px}
@@ -333,9 +335,10 @@ function rowEl(r,pos,n,child){
   main.appendChild(titleCell(r,child));
   var m=metaLine(r,inStack,child);
   if(m) main.appendChild(m);
+  if(r.progress) main.appendChild(h('span','mobile-progress',r.progress));
   tr.appendChild(main);
   var stc=h('td','c-st');
-  stc.appendChild(h('span','st',{building:'Building',done:'Done',failed:'Failed'}[r.status]));
+  stc.appendChild(h('span','st',{building:r.progress||'Building',done:'Done',failed:'Failed'}[r.status]));
   tr.appendChild(stc);
   tr.appendChild(h('td','n c-n'+(r.status==='building'||!r.thread_count?' dim':''),r.status==='building'?'–':String(r.thread_count||0)));
   tr.appendChild(h('td','when c-when',fmtWhen(r.updated_at)));
@@ -479,7 +482,8 @@ function renderRail(){
   var base=r.base_ref||short(r.base), head=r.head?short(r.head):r.head_ref;
   if(base) dl(refs,'Base',base,true);
   if(head) dl(refs,'Head',head,true);
-  dl(refs,'Built',fmtBuilt(r.created_at)+(r.batches?' · '+r.batches+(r.batches===1?' batch':' batches'):''));
+  if(r.progress) dl(refs,'Progress',r.progress);
+  dl(refs,r.status==='building'?'Started':'Built',fmtBuilt(r.created_at)+(r.batches?' · '+r.batches+(r.batches===1?' batch':' batches'):''));
   if(r.managed) dl(refs,'Checkout','Managed clone');
   else if(r.repo) dl(refs,'Checkout',r.repo,true);
   rail.appendChild(refs);

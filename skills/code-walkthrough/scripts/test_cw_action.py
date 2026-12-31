@@ -156,9 +156,13 @@ def test_old_head_while_pr_head_is_ours_keeps_polling(tmp_path, monkeypatch):
     assert "ready" in e.written()[0][2]["body"]
 
 
-def test_timeout_is_not_reported_as_ready(tmp_path, monkeypatch):
+@pytest.mark.parametrize("strict", [False, True])
+def test_timeout_is_not_reported_as_ready(tmp_path, monkeypatch, strict):
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     e = make(tmp_path, monkeypatch, lambda: status("done", OLD), post=(202, {**ACCEPTED, "status": "queued"}, {}))
-    assert e.run(wait_minutes=1) == 0
+    assert e.run(wait_minutes=1, fail_on_timeout=strict) == int(strict)
+    assert "Completion unconfirmed" in summary.read_text()
     body = e.written()[0][2]["body"]
     assert "not ready" in body and "ready:" not in body
     assert e.outputs()["status"] == "timeout"
@@ -281,6 +285,10 @@ def test_superseded_leaves_the_newer_line(tmp_path, monkeypatch):
 def test_link_in_config():
     env = {"CW_SERVER": "https://cw", "CW_SECRET": "s", "CW_REPO": "o/r", "CW_PR": "7", "CW_HEAD_SHA": SHA}
     assert cw_action.config(env)["link_in"] == "comment"
+    assert cw_action.config(env)["wait_minutes"] == 30
+    assert cw_action.config({**env, "CW_WAIT_MINUTES": "12.5"})["wait_minutes"] == 12.5
+    with pytest.raises(SystemExit, match="wait-minutes"):
+        cw_action.config({**env, "CW_WAIT_MINUTES": "inf"})
     with pytest.raises(SystemExit, match="::error::link-in"):
         cw_action.config({**env, "CW_LINK_IN": "body"})
 

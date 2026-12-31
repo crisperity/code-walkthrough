@@ -164,8 +164,26 @@ collaborators, never checks out PR code, and needs only `pull-requests: write` f
 The Action calls `POST /api/ci/build` with `{"repo": "owner/name", "pr": <number>, "head_sha":
 "<40 hex>"}` and `Authorization: Bearer <secret>`. It retries 502, 503, 504 and 524 up to four
 times. A 409 (the PR head moved) or 429 only warns, and the step succeeds. Auth and trust errors
-fail the step. With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` until the build is
-done, failed, superseded or the wait ends (`wait-minutes`, default 20), then writes the comment.
+fail the step. The example uses `wait: "false"` so CI publishes the link as soon as the
+server accepts the build. A successful submission says nothing about completion.
+With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` until the build is
+done, failed, superseded or the wait ends (`wait-minutes`, default 30), then publishes the final status.
+A timeout adds a warning and a job summary. Set `fail-on-timeout: "true"` to fail
+the step after publishing the link and outputs. In either mode the server continues
+building. A failed build emits a warning. Once recorded, the status endpoint includes
+`elapsed_ms` for the background build, excluding initial queueing and preparation.
+Use `build_id` to match the active build to its [local history](live.md).
+For builds started by CI, `total_ms` measures server receipt through completion,
+including preparation and any recorded queue wait. It excludes GitHub runner
+startup and polling. A request joining an existing build shares its ID and timing.
+History includes `resolve_ms` for the PR lookup, `start_lock_ms` for the start
+lock and `prepare_ms` for preparation, which already includes `repo_ms`.
+The worker records the head checkout separately inside `elapsed_ms`.
+
+When a verified newer head arrives, queued model calls stop and active Claude processes
+are cancelled. In-flight HTTP requests can finish. The server rechecks the PR head and
+trust before starting the follow-up, including after a restart. Matching validated batches
+can be reused when the diff bytes and generation settings match.
 The Action's outputs are `url`, `status` and `head-sha`.
 
 With `link-in: description` (default `comment`) the Action posts no comment and keeps one line at

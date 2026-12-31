@@ -431,3 +431,16 @@ def test_missing_diff_text_falls_back_to_same_path_and_reads_a_move_as_new(monke
 
     assert symbol["existed"] is False
     assert symbol["removed"] is False
+
+
+def test_batch_reads_match_git_show_across_missing_and_unusual_paths(tmp_path):
+    files = {"gone.py": "pass\n", "a b.py": "def f():\r\n    pass\r\n",
+             "line\nbreak.py": "x = 1", "empty.py": ""}
+    changed = {"gone.py": None, "new.py": "def g():\n    return 2\n"}
+    repo, base, head = cw_testlib.make_repo(tmp_path, files, changed)
+    paths = sorted(set(files) | set(changed))
+    with complexity.batch_reader(repo) as read:
+        for ref in (base, head):
+            for path in paths:
+                assert read(ref, path) == complexity.git_show(repo, ref, path)
+        assert complexity.analyse(repo, base, head, paths, reader=read) == complexity.analyse(repo, base, head, paths)

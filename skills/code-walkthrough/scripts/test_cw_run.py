@@ -22,13 +22,21 @@ import cw_run  # noqa: E402
 import cw_store  # noqa: E402
 import cw_testlib  # noqa: E402
 import fanout  # noqa: E402
-from validate_analysis import WITHHELD_NOTE  # noqa: E402
+from validate_analysis import OMITTED_NOTE, WITHHELD_NOTE  # noqa: E402
 
 
 def _config(**overrides):
     cfg = dict(cw_store.DEFAULTS)
     cfg.update(overrides)
     return cfg
+
+
+def test_batch_target_tracks_slots_and_honors_smaller_limits():
+    assert cw_run._batch_target(_config()) == 8
+    assert cw_run._batch_target(_config(max_concurrency=2)) == 4
+    assert cw_run._batch_target(_config(max_concurrency=12)) == 8
+    assert cw_run._batch_target(_config(batch_max_count=3)) == 3
+    assert cw_run._batch_target(_config(batch_max_count=0)) == 0
 
 
 def _prepare_batches(tmp, repo, base, head, max_lines=1):
@@ -138,7 +146,7 @@ def test_stubbed_long_line_file_reaches_the_model_headers_only_and_passes_with_t
             prompt = json.dumps(stub.requests)
         assert big not in prompt and "KB omitted" in prompt and seed["files"][0]["hunks"][0]["header"] in prompt
         frag = json.loads((d / "batches" / "fragment-1.json").read_text())
-        assert {h["note"] for h in frag["files"][0]["hunks"]} == {WITHHELD_NOTE}
+        assert {h["note"] for h in frag["files"][0]["hunks"]} == {OMITTED_NOTE}
         assert json.loads((d / "meta.json").read_text())["withheld"] == {"1": ["foo.py"]}
 
 
@@ -287,7 +295,7 @@ def test_routed_retry_passes_withheld_paths_and_keeps_the_fragment_when_flagged(
         assert "batch 1 (b.py)" in json.loads((d / "meta.json").read_text())["steps"]["routed"]["remedy"]
 
 
-def test_llm_error_counts_as_one_failed_conversation_and_moves_on():
+def test_llm_error_counts_as_one_failed_conversation_and_moves_on(capsys):
     with tempfile.TemporaryDirectory() as tmp:
         repo, base, head = cw_testlib.make_repo(tmp, {"foo.py": "a\nb\nc\n"}, {"foo.py": "a\nX\nc\n"})
         d, manifest = _prepare_batches(tmp, repo, base, head)
@@ -302,6 +310,13 @@ def test_llm_error_counts_as_one_failed_conversation_and_moves_on():
             config = _config(profiles={"a": stub.profile("bad"), "e": stub.profile("good")},
                               roles={"analysis": "a", "escalate": "e"})
             ok = cw_run._run_batch(d, 1, entry, config, None)
+        logs = capsys.readouterr().err
+        calls = [json.loads(line.split(" ", 1)[1]) for line in logs.splitlines() if line.startswith("cw_call ")]
+        assert [c["http"] for c in calls] == [500, 500, 500, 200]
+        assert [c["attempt"] for c in calls] == [1, 2, 3, 1]
+        assert calls[-1]["outcome"] == "ok" and calls[-1]["tool_calls"] == 1
+        assert calls[0]["job_id"] != calls[-1]["job_id"]
+        assert "does the X thing" not in logs and "foo.py" not in logs
         assert ok is True
         assert stub.count("bad") == 3
         assert stub.count("good") == 1
@@ -796,6 +811,7 @@ def test_visuals_pass_runs_after_symdelta_joined_and_a_failed_pass_leaves_the_ru
             monkeypatch.setattr(cw_run, "_run_visuals", failing_visuals)
             monkeypatch.setattr(cw_run, "_final_build", lambda *a, **k: True)
             assert cw_run.run(d) == "done"
+            assert cw_store.read_meta(d)["elapsed_ms"] >= 0
         assert order == ["symdelta", "visuals"]
 
 
@@ -847,6 +863,8 @@ def test_llm_error_reaches_run_failure(route, small_diff_lines, generic):
         assert saved["status"] == "failed"
         assert "403" in saved["error"]
         assert saved["error"] != generic
+        trace, = (d / "build-history").glob("*.json")
+        assert cw_store.read_json(trace)["status"] == "failed"
         assert saved["remedy"] == cw_llm._CLAUDE_AUTH_REMEDY
 
 
@@ -1066,12 +1084,34 @@ def test_reuse_keeps_a_passing_fragment_at_the_same_sig_a_new_head_clears_it():
         assert d2 == d
         assert json.loads((d2 / "batches" / "fragment-1.json").read_text()) == frag
 
+        manifest = cw_store.read_json(d / "batches" / "manifest.json")
+        config = _config(profiles={name: {"model": name, "base_url": "http://localhost"}
+                                   for name in ("primary", "fallback", "other")},
+                         roles={"analysis": "primary", "escalate": "fallback"})
+        keys = cw_run._step_keys(d, _meta2, config)
+        cw_run._checkpoint_batches(d, manifest, keys)
+        saved = cw_run._step_keys(d, _meta2, cw_store.load_config())
+        saved.update(notes=[saved["notes"]], escalate="old-fallback")
+        cw_store.update_meta(d, lambda m: m.update(status="interrupted", step_keys=saved))
+        _, retry_meta, _ = cw_run.prepare_walkthrough(params)
+        assert not retry_meta["batches_done"] and not (d / "batches" / "fragment-1.json").exists()
+        config["roles"]["escalate"] = "other"
+        cw_run._resume_batches(d, manifest, cw_run._step_keys(d, _meta2, config))
+        assert not (d / "batches" / "fragment-1.json").exists()
+        cw_store.write_json(d / "batches" / "fragment-1.json", frag)
+        cw_run._checkpoint_batches(d, manifest, keys)
+        (d / "batches" / "fragment-1.json").unlink()
+        cw_run._resume_batches(d, manifest, keys)
+        assert cw_store.read_json(d / "batches" / "fragment-1.json") == frag
+        cw_run._checkpoint_batches(d, manifest, keys)
+
         (repo / "foo.py").write_text("a\nY\n")
         cw_testlib.git(repo, "add", "-A")
         cw_testlib.git(repo, "commit", "-q", "--amend", "-m", "head2")
 
         d3, _meta3, _reused3 = cw_run.prepare_walkthrough(params)
         assert d3 == d
+        cw_run._resume_batches(d, cw_store.read_json(d / "batches" / "manifest.json"), keys)
         assert not (d3 / "batches" / "fragment-1.json").exists()
 
 
@@ -1492,5 +1532,215 @@ def test_glossary_step_runs_in_parallel_with_visuals_and_a_failure_leaves_the_ru
             monkeypatch.setattr(cw_run, "_run_glossary", fake("glossary"))
             monkeypatch.setattr(cw_run, "_final_build", lambda *a, **k: True)
             assert cw_run.run(d) == "done"
+            assert sorted(reached) == ["glossary", "visuals"]
+            first = cw_store.read_meta(d)["build_id"]
+            reached.clear()
+            received = time.time_ns() // 1_000_000 - 1000
+            cw_store.update_meta(d, lambda m: m.update(refresh=True, pending_timing={"received_ms": received}))
+            assert cw_run.run(d) == "done"
+            traces = [cw_store.read_json(p) for p in sorted((d / "build-history").glob("*.json"))]
+            assert len(traces) == 2 and traces[0]["build_id"] == first != traces[1]["build_id"]
+            assert traces[1]["refresh"] and traces[1]["total_ms"] >= traces[1]["elapsed_ms"] + 1000
+            assert traces[1]["usage"]["output"] == 0
+            assert traces[0]["coverage"]["files"] == 1
+            assert all(e["build_id"] == first for e in traces[0]["events"])
+            assert {"settings", "checkout", "call", "plan"} <= {e["event"] for e in traces[0]["events"]}
+            assert "foo.py" not in json.dumps(traces)
         assert sorted(reached) == ["glossary", "visuals"]
         assert "glossary" in cw_run.STEPS
+
+
+def test_fanout_visuals_scope_groups_and_render_concepts_without_picture_calls():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
+        with cw_testlib.StubLLM({}, delay=0.15) as stub:
+            d, meta = _two_group_dir(home, tmp, stub)
+            meta["route"] = "fanout"
+            stub.script = _scoped(concepts=[_submit({"concepts": [{**CONCEPT, "before": "a<b"}]})],
+                                  overview=[_submit({"overview": _overview()})],
+                                  group_0=[_group(0)], group_1=[_group(1)])
+            assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+            assert stub.peak_in_flight == 4
+            assert len(stub.requests) == 4
+            assert "1 | Edge |" not in _system_text(_requests_for(stub, "group-0")[0])
+            assert "a&lt;b" in cw_store.read_json(d / "visuals.json")["concepts"][0]["html"]
+            saved = cw_store.read_meta(d)
+            assert saved["steps"]["visuals"]["progress"] == {"done": 4, "total": 4}
+            assert len(saved["jobs"]) == 4
+            assert all(job["attempts"] == 1 for job in saved["jobs"])
+            assert all(job["calls"][0]["estimated"] is False for job in saved["jobs"])
+
+
+def test_fanout_keeps_overview_when_only_the_call_edges_need_repair():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
+        with cw_testlib.StubLLM({}) as stub:
+            d, meta = _visuals_dir(home, tmp, stub)
+            meta["route"] = "fanout"
+            cw_store.write_json(d / "symdelta.json", NULL_SYMDELTA)
+            bad = {"overview": _overview(), "calls": [{"from": "foo.py:nope", "to": "foo.py:X", "state": "new"}]}
+            good = {"calls": [{"from": "foo.py:X", "to": "foo.py:b", "state": "new"}]}
+            stub.script = _scoped(overview=[_submit(bad), _submit(good)], group_0=[_group(0)])
+            assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+            assert cw_store.read_json(d / "visuals.json")["overview"]["title"] == "Foo changes"
+            assert (d / "symdelta.model.json").exists()
+            assert len(_requests_for(stub, "overview")) == 2
+
+
+def test_repair_only_rejected_notes_and_resume_after_rebatching(tmp_path):
+    repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "alpha_count = 1\n", "b.py": "beta_size = 1\n"},
+                                           {"a.py": "alpha_count = 2\n", "b.py": "beta_size = 2\n"})
+    d, manifest = _prepare_batches(tmp_path, repo, base, head, max_lines=1000)
+    entry, = manifest
+    fragment = _passing_fragment(cw_store.read_json(Path(entry["seed"])))
+    a, b = fragment["files"]
+    a["hunks"][0]["note"] = "Increase alpha_count"
+    b["hunks"][0]["note"] = "Increase unrelated_value"
+    corrected = {"files": [{**f, "role": "overwrite", "hunks": [
+        {**f["hunks"][0], "note": "Increase beta_size"}]} for f in (a, b)]}
+    with cw_testlib.StubLLM({"m": [cw_testlib.tool_call("submit_fragment", x)
+                                   for x in (fragment, corrected)]}) as stub:
+        cfg = _config(profiles={"a": stub.profile("m")}, roles={"analysis": "a"})
+        ok, result, problems, _ = cw_run._run_fragment_conversation(d, 1, entry, cfg, None, "analysis")
+        assert ok, problems
+        assert len(stub.requests) == 2
+        retry = cw_testlib.last_user_text(stub.requests[1])
+        assert "beta_size" in retry and "alpha_count" not in retry
+        assert result["files"][0] == a and result["files"][1]["role"] == b["role"]
+    cw_run._checkpoint_batches(d, manifest, {})
+    _, split = _prepare_batches(tmp_path / "other", repo, base, head)
+    cw_run._resume_batches(d, split, {})
+    assert [cw_store.read_json(Path(e["fragment"]))["files"][0] for e in split] == result["files"]
+    Path(split[1]["fragment"]).unlink()
+    cw_run._checkpoint_batches(d, split, {})
+    Path(entry["fragment"]).unlink()
+    cw_run._resume_batches(d, manifest, {})
+    assert list(cw_store.read_meta(d)["carry"]["1"]["keep"]) == ["b.py"]
+    assert cw_store.read_json(Path(entry["seed"]))["files"][0] == a
+
+
+def test_staged_visuals_reuse_finished_work(monkeypatch, tmp_path):
+    with cw_testlib.temp_home() as home, cw_testlib.StubLLM({}) as stub:
+        d, meta = _two_group_dir(home, tmp_path, stub)
+        meta = cw_store.update_meta(d, lambda m: m.update(route="fanout", status="done", title="Change flow"))
+        graph = _overview()
+        del graph["title"]
+        stub.script = _scoped(concepts=[_submit({"concepts": [CONCEPT]})],
+                              overview=[_submit({"overview": graph})],
+                              group_0=[_group(0)], group_1=[_group(1)])
+        config = dict(cw_store.load_config(), initial_visual_groups=1)
+        assert cw_run._run_visuals(d, meta, config, None)
+        assert cw_store.read_json(d / "visuals.json")["overview"]["title"] == "Change flow"
+        assert len(stub.requests) == 3 and not _requests_for(stub, "group-1")
+        assert cw_testlib.tool_names(_requests_for(stub, "group-0")[0]) == ["submit_visuals"]
+        monkeypatch.setattr(cw_run, "_render_page", lambda *_: types.SimpleNamespace(returncode=0))
+        assert cw_run.main(["visuals", "--dir", str(d), "--remaining"]) == 0
+        assert len(stub.requests) == 4 and len(_requests_for(stub, "group-1")) == 1
+        assert (d / "prior" / "visuals.json").read_bytes() == (d / "visuals.json").read_bytes()
+        assert [g["html"] for g in cw_store.read_json(d / "visuals.json")["groups"]] == ["<p>g0</p>", "<p>g1</p>"]
+
+
+@pytest.mark.parametrize("verdict", ["Review carefully", ""])
+def test_prose_last_attempt_keeps_only_valid_groups_and_checks_required_fields(tmp_path, verdict, capsys):
+    repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "one\n"}, {"a.py": "two\n"})
+    d, manifest = _prepare_batches(tmp_path, repo, base, head)
+    entry, = manifest
+    fragment = _passing_fragment(cw_store.read_json(Path(entry["seed"])))
+    fragment["files"][0]["hunks"][0]["note"] = "Replace one with two"
+    cw_store.write_json(Path(entry["fragment"]), fragment)
+    bad = {"overview": "Review changes", "verdict": verdict, "groups": [
+        {"title": "Bad"}, {"title": "Good", "paths": ["a.py", "invented"]},
+        {"title": "Duplicate", "paths": ["a.py"]}]}
+    with cw_testlib.StubLLM({"m": [cw_testlib.tool_call("submit_prose", bad)] * 3}) as stub:
+        cfg = _config(profiles={"a": stub.profile("m")}, roles={"prose": "a"})
+        status, lines = cw_run._run_prose(d, {"target": "t"}, cfg, None, 1)
+        events = [json.loads(line.split(" ", 1)[1]) for line in capsys.readouterr().err.splitlines()
+                  if line.startswith("cw_validation ")]
+        assert [e["submission"] for e in events if e["retry"]] == [1, 2]
+        assert "invented" not in json.dumps(events)
+        assert len(stub.requests) == 3
+        if verdict:
+            assert status == "ok", lines
+            assert cw_store.read_json(d / "analysis.json")["groups"] == [{"title": "Good", "paths": ["a.py"]}]
+        else:
+            assert status == "failed" and "verdict is empty" in lines
+            assert not (d / "analysis.json").exists()
+
+
+def test_independent_routed_repairs_overlap_and_merge_in_order(tmp_path, monkeypatch):
+    repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "a", "b.py": "b"},
+                                            {"a.py": "aa", "b.py": "bb"})
+    d, manifest = _prepare_batches(tmp_path, repo, base, head)
+    barrier = threading.Barrier(2)
+
+    def fix(d, n, entry, *args, **kwargs):
+        barrier.wait(timeout=5)
+        fragment = _passing_fragment(json.loads(Path(entry["seed"]).read_text()))
+        fragment["files"][0]["hunks"][0]["note"] = "Double the original letter"
+        cw_store.write_json(d / "batches" / f"fragment-{n}.json", fragment)
+        return True, fragment, [], None
+
+    monkeypatch.setattr(cw_run, "_run_fragment_conversation", fix)
+    cw_store.write_json(d / "prose.json", {"target": "t", "overview": "o", "verdict": "v"})
+    ok, problems = cw_run._route_and_finalize(d, {}, _config(max_concurrency=2), None, 2, manifest,
+                                             ["b.py: role is empty", "a.py: role is empty"])
+    assert ok, problems
+    assert [f["path"] for f in cw_store.read_json(d / "analysis.json")["files"]] == ["a.py", "b.py"]
+
+
+def test_effort_change_invalidates_only_affected_generation_keys(tmp_path):
+    profile = {"kind": "claude-code", "model": "sonnet"}
+    config = _config(profiles={"p": profile, "a": dict(profile)}, roles={"analysis": "a", "prose": "p"})
+    before = cw_run._step_keys(tmp_path, {}, config)
+    config["profiles"]["a"]["effort"] = "medium"
+    after = cw_run._step_keys(tmp_path, {}, config)
+    assert [k for k in before if before[k] != after[k]] == ["notes"]
+
+
+@pytest.mark.parametrize("reply", ["arrow", "invented"])
+def test_visual_patch_is_scoped_and_invalid_choice_falls_back(reply):
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp, cw_testlib.StubLLM({}) as stub:
+        d, meta = _visuals_dir(home, tmp, stub)
+        meta["route"] = "fanout"
+        broken = ('<svg width="100" height="50"><title>Keep this title</title>'
+                  '<defs><marker id="arrow"/></defs><line marker-end="url(#arow)"/></svg>')
+        graph = _overview()
+        graph["edges"][0]["to"] = "missing"
+        full = _scoped(overview=[_submit({"overview": graph})],
+                       group_0=[_submit({"groups": [{"index": 0, "html": broken}]}), G0])
+
+        def script(body, n):
+            if body["tools"][0]["function"]["name"] == "repair_visual":
+                assert len(body["tools"]) == 1
+                prompt = cw_testlib.last_user_text(body)
+                assert "Keep this title" not in prompt and "foo.py" not in prompt
+                return cw_testlib.tool_call("repair_visual", {"id0": reply if "arow" in prompt else "b"})
+            return full(body, n)
+
+        stub.script = script
+        assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+        result = cw_store.read_json(d / "visuals.json")
+        assert result["overview"]["edges"][0]["to"] == "b"
+        assert result["overview"]["nodes"][0]["label"] == "Caller"
+        html = result["groups"][0]["html"]
+        if reply == "arrow":
+            assert 'marker-end="url(#cwv1-arrow)"' in html and "Keep this title" in html
+            assert len(stub.requests) == 5
+        else:
+            assert html == "<p>g</p>" and len(stub.requests) == 6
+
+
+def test_visual_local_repair_revalidates_and_never_relaxes_sanitizer():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp, cw_testlib.StubLLM({}) as stub:
+        d, meta = _two_group_dir(home, tmp, stub)
+        meta["route"] = "fanout"
+        raw = ('<div style="grid-gap: 4px"><svg width="100" width="100" height="50">'
+               '<title>Flow &amp; state</title></svg></div>')
+        def picture(i, html):
+            return _submit({"groups": [{"index": i, "html": html}]})
+        stub.script = _scoped(overview=[_submit({"overview": _overview()})], group_0=[picture(0, raw)],
+                              group_1=[picture(1, raw.replace("<svg ", '<svg onload="bad" ')), _group(1)])
+        assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+        first, second = cw_store.read_json(d / "visuals.json")["groups"]
+        assert 'viewBox="0 0 100 50"' in first["html"] and 'aria-label="Flow &amp; state"' in first["html"]
+        assert 'style="gap: 4px"' in first["html"] and first["html"].count('width="100"') == 1
+        assert second["html"] == "<p>g1</p>"
+        assert len(_requests_for(stub, "group-0")) == 1 and len(_requests_for(stub, "group-1")) == 2

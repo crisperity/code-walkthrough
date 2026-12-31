@@ -520,13 +520,17 @@ entry = entries[min(n, len(entries) - 1)] if entries else {"stdout": "", "exit":
 start = time.time()
 _append_log({"event": "start", "argv": argv, "pid": os.getpid(), "pgid": os.getpgrp(),
              "cwd": os.getcwd(), "model": model, "start": start})
+if isinstance(entry, dict) and entry.get("_cw_read_delay"):
+    time.sleep(entry["_cw_read_delay"])
 stdin_data = sys.stdin.read()
 
 while isinstance(entry, dict) and "_cw_delay" in entry:
     if entry.get("_cw_spawn_child"):
-        devnull = open(os.devnull, "wb")
+        devnull = None if entry.get("_cw_exit_parent") else open(os.devnull, "wb")
         (root / "child.pid").write_text(
             str(subprocess.Popen(["sleep", "30"], stdout=devnull, stderr=devnull).pid))
+        if entry.get("_cw_exit_parent"):
+            sys.exit(0)  # child still holds the output pipes
     time.sleep(entry["_cw_delay"])
     entry = entry["_cw_entry"]
 

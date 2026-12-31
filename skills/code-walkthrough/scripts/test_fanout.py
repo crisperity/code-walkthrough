@@ -89,6 +89,13 @@ def test_max_batches_caps_the_fanout():
     assert len(batches) <= 4
 
 
+def test_whole_files_can_fit_the_last_round_without_overriding_character_limit():
+    chunks = [(f"{i}.py", "a\n" * n) for i, n in enumerate([6, 5, 5, 4])]
+    assert [len(g) for g in batch(chunks, 1, 2)] == [2, 2]
+    assert [len(g) for g in batch(chunks, 1, 2, max_chars=20)] == [1, 2, 1]
+    assert len(batch(chunks, 10, 0)) == 3
+
+
 def test_merge_orders_by_the_diff_and_carries_prose():
     with tempfile.TemporaryDirectory() as tmp:
         one = Path(tmp) / "f1.json"
@@ -293,3 +300,9 @@ def test_batch_counts_a_withheld_file_at_its_stubbed_size():
     golden = "diff --git a/x.golden.xml b/x.golden.xml\n--- a/x.golden.xml\n+++ b/x.golden.xml\n@@ -1,1 +1,1 @@\n+" + "g" * 5000 + "\n"
     chunks = [("x.golden.xml", golden), ("a.py", _plain("a.py"))]
     assert len(batch(chunks, max_lines=1000, max_batches=1, max_chars=1000)) == 1
+
+
+def test_token_budget_survives_line_rebalancing():
+    chunks = [(name, _file_diff(name, 2)) for name in ("a.py", "b.py")]
+    assert batch(chunks, 400, 1) == [chunks]
+    assert batch(chunks, 400, 1, max_tokens=450) == [[chunks[0]], [chunks[1]]]
