@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -82,18 +83,43 @@ _NAV_OPEN, _NAV_CLOSE = "<!-- cw-nav -->", "<!-- /cw-nav -->"
 _FAVICON_LINK = f'<link rel="icon" href="{_FAVICON_HREF}">'
 
 
+def _read_version(path=Path(__file__).resolve().parents[3] / ".claude-plugin" / "marketplace.json"):
+    try:
+        version = json.loads(path.read_text(encoding="utf-8"))["plugins"][0]["version"]
+    except (OSError, ValueError, LookupError, TypeError):
+        return None
+    return version if isinstance(version, str) and version else None
+
+
+def _footer(version):
+    if not version:
+        return ""
+    return ("<style>.cw-ver{block-size:40px;text-align:center;color:var(--muted);"
+            "font:12px/40px system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}</style>"
+            f'<footer class="cw-ver">code-walkthrough {html_escape(version)}</footer>')
+
+
+_VERSION = _read_version()
+_FOOTER = _footer(_VERSION)
+
+
 def _splice_nav(html, index=False):
-    """Add the shared omnibox/header asset and a favicon. The index template marks the spot with
-    placeholders; walkthrough pages may contain those strings in their code view, so they get the
-    favicon before the first </head> and the nav before the last </body> instead."""
+    """Add the shared omnibox/header asset, a favicon and the version footer. The index template
+    marks the nav spot with placeholders; walkthrough pages may contain those strings in their code
+    view, so they get the favicon before the first </head> and the nav before the last </body> instead."""
     nav = _NAV_OPEN + _NAV_HTML + _NAV_CLOSE
     if index:
-        return html.replace(_FAVICON_PLACEHOLDER, _FAVICON_HREF).replace(_NAV_PLACEHOLDER, nav, 1)
+        html = html.replace(_FAVICON_PLACEHOLDER, _FAVICON_HREF).replace(_NAV_PLACEHOLDER, nav, 1)
+        return _before_body_end(html, _FOOTER)
     h = html.find("</head>")
     if h >= 0 and 'rel="icon"' not in html[:h]:
         html = html[:h] + _FAVICON_LINK + html[h:]
+    return _before_body_end(html, nav + _FOOTER)
+
+
+def _before_body_end(html, extra):
     i = html.rfind("</body>")
-    return html + nav if i < 0 else html[:i] + nav + html[i:]
+    return html + extra if i < 0 else html[:i] + extra + html[i:]
 
 
 def _mermaid_payload():
@@ -1116,10 +1142,12 @@ class _Handler(BaseHTTPRequestHandler):
         loopback = (f"127.0.0.1:{daemon.port}", f"localhost:{daemon.port}")
         if host not in (*loopback, *([daemon.hosted["netloc"]] if daemon.hosted else ())):
             return self._send_json(403, {"error": "forbidden"})
+        version = {"version": _VERSION} if _VERSION else {}
         if daemon.hosted:  # Host is client-controlled behind the proxy, so it can never unlock the detail form
-            return self._send_json(200, {"ok": True})
+            return self._send_json(200, {"ok": True, **version})
         self._send_json(200, {"protocol": cw_store.PROTOCOL, "pid": os.getpid(),
-                              "code": cw_store.code_id(), "busy": self.server.cw_daemon.is_working()})
+                              "code": cw_store.code_id(), "busy": self.server.cw_daemon.is_working(),
+                              **version})
 
     def _route_metrics(self):
         # no _check_host: a scraper reaches the server under its in-cluster name, the token is the gate

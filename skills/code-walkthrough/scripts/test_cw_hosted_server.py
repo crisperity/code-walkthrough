@@ -284,9 +284,9 @@ def test_host_and_origin_come_from_public_url(monkeypatch):
         assert call(daemon, "GET", "/api/walkthroughs", headers=h, origin=f"http://127.0.0.1:{daemon.port}").status == 403
         assert call(daemon, "GET", "/api/walkthroughs", headers=h, origin=PUBLIC).status == 200
         loopback = call(daemon, "GET", "/health", host=f"127.0.0.1:{daemon.port}")
-        assert loopback.status == 200 and json.loads(loopback.body) == {"ok": True}
+        assert loopback.status == 200 and json.loads(loopback.body) == {"ok": True, "version": cw_server._VERSION}
         public = call(daemon, "GET", "/health")
-        assert public.status == 200 and json.loads(public.body) == {"ok": True}
+        assert public.status == 200 and json.loads(public.body) == {"ok": True, "version": cw_server._VERSION}
         assert call(daemon, "GET", "/health", host="evil.test").status == 403
 
 
