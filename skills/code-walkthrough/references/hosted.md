@@ -164,8 +164,15 @@ collaborators, never checks out PR code, and needs only `pull-requests: write` f
 The Action calls `POST /api/ci/build` with `{"repo": "owner/name", "pr": <number>, "head_sha":
 "<40 hex>"}` and `Authorization: Bearer <secret>`. It retries 502, 503, 504 and 524 up to four
 times. A 409 (the PR head moved) or 429 only warns, and the step succeeds. Auth and trust errors
-fail the step. With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` until the build is
+fail the step. The example uses `wait: "false"` so CI publishes the link as soon as the
+server accepts the build. A successful submission says nothing about completion.
+With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` until the build is
 done, failed, superseded or the wait ends (`wait-minutes`, default 20), then writes the comment.
+A timeout or failed build emits a warning. A timeout leaves the server running.
+When a verified newer head arrives, queued model calls stop and active Claude processes
+are cancelled. In-flight HTTP requests can finish. The server rechecks the PR head and
+trust before starting the follow-up, including after a restart. Matching validated batches
+can be reused when the diff bytes and generation settings match.
 The Action's outputs are `url`, `status` and `head-sha`.
 
 With `link-in: description` (default `comment`) the Action posts no comment and keeps one line at

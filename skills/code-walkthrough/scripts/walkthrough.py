@@ -34,7 +34,7 @@ from complexity import NOTEWORTHY_DEPTH  # noqa: E402  one owner for "how deep i
 from fanout import rename_map  # noqa: E402  one owner for parsing "rename from/to" headers
 from links import line_range  # noqa: E402  one owner for a hunk's new-side line span
 from sections import _codeify  # noqa: E402  one owner for backtick-to-<code> conversion
-from validate_analysis import is_test_path  # noqa: E402  one owner for test-path classification
+from validate_analysis import OMITTED_NOTE, WITHHELD_NOTE, is_test_path  # noqa: E402  one owner for test-path classification
 from validate_analysis import parse_hunks  # noqa: E402  one owner for diff parsing
 
 DEFAULT_OPEN = 3
@@ -476,6 +476,10 @@ def render_html(groups, files, by_path, open_count=DEFAULT_OPEN, links=None, com
             if role:
                 out.append(f'  <p class="hunk-note">{_codeify(escape(role))}</p>')
             notes = _notes_for(entry, file["hunks"])
+            for message in (OMITTED_NOTE, WITHHELD_NOTE):
+                if message in notes:
+                    out.append(f'  <p class="hunk-note">{escape(message)}</p>')
+                    notes = [None if note == message else note for note in notes]
             for hunk, note in zip(file["hunks"], notes):
                 url = hunk_urls.get((path, hunk["prefix"]))
                 label = hunk_label(hunk["prefix"]) if url else ""

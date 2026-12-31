@@ -56,6 +56,18 @@ def _stamp(path):
         return None
 
 
+def _build_progress(meta):
+    steps = meta.get("steps") or {}
+    for key, label in (("render", "Rendering"), ("visuals", "Visuals"), ("glossary", "Glossary"),
+                       ("prose", "Overview"), ("small", "Analysis")):
+        step = steps.get(key) or {}
+        if step.get("status") == "running":
+            counts = step.get("progress") or {}
+            return f"{label} {counts['done']}/{counts['total']}" if counts.get("total") else label
+    total, done = meta.get("batches"), len(meta.get("batches_done") or [])
+    return f"Batches {done}/{total}" if total and done < total else "Building"
+
+
 def _meta_entry(d):
     ns = _stamp(d / "meta.json")
     hit = _META_CACHE.get(d)
@@ -65,6 +77,8 @@ def _meta_entry(d):
     e = None
     if isinstance(meta, dict):
         e = {f: meta.get(f) for f in META_FIELDS}
+        if meta.get("status") == "building":
+            e["progress"] = _build_progress(meta)
         e["key"], e["id"] = meta.get("key") or d.parent.name, meta.get("id") or d.name
     _META_CACHE[d] = (ns, e)
     return e
@@ -219,6 +233,7 @@ def _row(e, also, now):
         "target": e.get("target"), "base_ref": e.get("base_ref"), "head_ref": e.get("head_ref"),
         "base": e.get("base"), "head": e.get("head"), "created_at": e.get("created_at"), "created_bucket": created_bucket,
         "updated_at": e.get("updated_at"), "batches": e.get("batches"),
+        **({"progress": e["progress"]} if e.get("progress") else {}),
         "thread_count": e.get("thread_count", 0), "threads_preview": e.get("threads_preview", []),
         "managed": bool(e.get("managed")), "also": also, "parent": None, "stack": None, "bucket": None,
     }

@@ -87,6 +87,8 @@ DEFAULTS = {
     "max_conversation_tokens": 200000,
     "small_diff_lines": 1500,
     "batch_max_lines": 400,
+    "batch_max_count": 32,
+    "visual_workers": 0,  # inherit the global model limit
     "batch_max_chars": 120000,
     "trust": {"repos": [], "orgs": []},
     "repos": {},

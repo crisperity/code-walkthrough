@@ -153,6 +153,9 @@ def _finish(status, raw, profile, body):
             "completion_tokens": usage_raw.get("completion_tokens", 0),
             "estimated": False,
         }
+        cached = (usage_raw.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if isinstance(cached, int) and 0 <= cached <= usage["prompt_tokens"]:
+            usage["cache_read"] = cached
     else:
         # ponytail: chars/4 estimate, not a real tokenizer; upgrade if accuracy on
         # usage-omitting providers matters.
@@ -162,6 +165,37 @@ def _finish(status, raw, profile, body):
             "estimated": True,
         }
     return message, usage
+
+
+def _acquire(profile):
+    sem = _current_semaphore()
+    start = time.monotonic()
+    stop = profile.get("_cancelled")
+    if stop:
+        while not stop():
+            if sem.acquire(timeout=0.25):
+                if not stop():
+                    break
+                sem.release()
+        else:
+            raise LLMError("superseded", kind="cancelled")
+    else:
+        sem.acquire()
+    now = time.monotonic()
+    if "_timings" in profile:
+        profile["_timings"].append({"queue_ms": round((now-start)*1000)})
+    return sem, now
+
+
+def _release(profile, sem, start, status=None):
+    sem.release()
+    if "_timings" in profile:
+        row = profile["_timings"][-1]
+        row["duration_ms"] = round((time.monotonic()-start)*1000)
+        if status:
+            row["http"] = status
+        if sys.exc_info()[1]:
+            row["error"] = getattr(sys.exc_info()[1], "kind", "error")
 
 
 def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=None):
@@ -191,8 +225,7 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
     payload = json.dumps(body).encode()
 
     for attempt in range(ATTEMPTS):
-        sem = _current_semaphore()
-        sem.acquire()
+        sem, started = _acquire(profile)
         status = None
         raw = b""
         resp_headers = {}
@@ -222,7 +255,7 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
         except ConnectionRefusedError as e:
             raise LLMError(str(e), kind="connect", remedy=f"nothing listening at {base_url}") from e
         finally:
-            sem.release()
+            _release(profile, sem, started, status)
 
         if status not in _RETRY_STATUSES:
             return _finish(status, raw, profile, body)
@@ -231,7 +264,15 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
             kind = "rate" if status == 429 else "server"
             raise LLMError(f"HTTP {status} from {base_url} after {ATTEMPTS} attempts", kind=kind, status=status)
 
-        time.sleep(_retry_sleep(resp_headers, attempt))
+        delay = _retry_sleep(resp_headers, attempt)
+        stop = profile.get("_cancelled")
+        while stop and delay > 0:
+            if stop():
+                raise LLMError("superseded", kind="cancelled")
+            time.sleep(min(delay, 0.25))
+            delay -= 0.25
+        if not stop:
+            time.sleep(delay)
 
     raise AssertionError("unreachable")  # pragma: no cover
 
@@ -341,8 +382,11 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
         cut = len(confine) - (confine[-1] == "--")
         argv = confine[:cut] + ["--ro-bind", system_file, system_file] + confine[cut:] + argv
 
-    sem = _current_semaphore()
-    sem.acquire()
+    try:
+        sem, started = _acquire(profile)
+    except BaseException:
+        os.unlink(system_file)
+        raise
     try:
         try:
             proc = subprocess.Popen(
@@ -353,20 +397,47 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
             raise LLMError(
                 "claude not on PATH", kind="config", remedy=_CLAUDE_NOT_ON_PATH_REMEDY,
             ) from e
-        try:
-            out, err = proc.communicate(input=prompt, timeout=timeout)
-        except subprocess.TimeoutExpired as e:
+        # Keep a single writer for stdin. Retrying communicate after a timeout
+        # can strand a partially written prompt when the CLI starts reading late.
+        stop = profile.get("_cancelled")
+        finished = threading.Event()
+        cancelled = False
+
+        def kill():
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+        def watch():
+            nonlocal cancelled
+            while not finished.wait(0.25):
+                # Descendants may still hold the pipes after the CLI exits.
+                if stop() and not finished.is_set():
+                    cancelled = True
+                    kill()
+                    return
+
+        if stop:
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
+        try:
+            out, err = proc.communicate(input=prompt, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            kill()
             proc.communicate()
             raise LLMError(
                 "claude process timed out", kind="timeout",
                 remedy="raise timeout_s in config.json",
             ) from e
+        finally:
+            finished.set()
+            if stop:
+                watcher.join()
+        if cancelled:
+            raise LLMError("superseded", kind="cancelled")
     finally:
-        sem.release()
+        _release(profile, sem, started)
         os.unlink(system_file)
 
     try:

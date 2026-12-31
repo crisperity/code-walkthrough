@@ -22,7 +22,7 @@ import cw_run  # noqa: E402
 import cw_store  # noqa: E402
 import cw_testlib  # noqa: E402
 import fanout  # noqa: E402
-from validate_analysis import WITHHELD_NOTE  # noqa: E402
+from validate_analysis import OMITTED_NOTE, WITHHELD_NOTE  # noqa: E402
 
 
 def _config(**overrides):
@@ -138,7 +138,7 @@ def test_stubbed_long_line_file_reaches_the_model_headers_only_and_passes_with_t
             prompt = json.dumps(stub.requests)
         assert big not in prompt and "KB omitted" in prompt and seed["files"][0]["hunks"][0]["header"] in prompt
         frag = json.loads((d / "batches" / "fragment-1.json").read_text())
-        assert {h["note"] for h in frag["files"][0]["hunks"]} == {WITHHELD_NOTE}
+        assert {h["note"] for h in frag["files"][0]["hunks"]} == {OMITTED_NOTE}
         assert json.loads((d / "meta.json").read_text())["withheld"] == {"1": ["foo.py"]}
 
 
@@ -1066,12 +1066,34 @@ def test_reuse_keeps_a_passing_fragment_at_the_same_sig_a_new_head_clears_it():
         assert d2 == d
         assert json.loads((d2 / "batches" / "fragment-1.json").read_text()) == frag
 
+        manifest = cw_store.read_json(d / "batches" / "manifest.json")
+        config = _config(profiles={name: {"model": name, "base_url": "http://localhost"}
+                                   for name in ("primary", "fallback", "other")},
+                         roles={"analysis": "primary", "escalate": "fallback"})
+        keys = cw_run._step_keys(d, _meta2, config)
+        cw_run._checkpoint_batches(d, manifest, keys)
+        saved = cw_run._step_keys(d, _meta2, cw_store.load_config())
+        saved.update(notes=[saved["notes"]], escalate="old-fallback")
+        cw_store.update_meta(d, lambda m: m.update(status="interrupted", step_keys=saved))
+        _, retry_meta, _ = cw_run.prepare_walkthrough(params)
+        assert not retry_meta["batches_done"] and not (d / "batches" / "fragment-1.json").exists()
+        config["roles"]["escalate"] = "other"
+        cw_run._resume_batches(d, manifest, cw_run._step_keys(d, _meta2, config))
+        assert not (d / "batches" / "fragment-1.json").exists()
+        cw_store.write_json(d / "batches" / "fragment-1.json", frag)
+        cw_run._checkpoint_batches(d, manifest, keys)
+        (d / "batches" / "fragment-1.json").unlink()
+        cw_run._resume_batches(d, manifest, keys)
+        assert cw_store.read_json(d / "batches" / "fragment-1.json") == frag
+        cw_run._checkpoint_batches(d, manifest, keys)
+
         (repo / "foo.py").write_text("a\nY\n")
         cw_testlib.git(repo, "add", "-A")
         cw_testlib.git(repo, "commit", "-q", "--amend", "-m", "head2")
 
         d3, _meta3, _reused3 = cw_run.prepare_walkthrough(params)
         assert d3 == d
+        cw_run._resume_batches(d, cw_store.read_json(d / "batches" / "manifest.json"), keys)
         assert not (d3 / "batches" / "fragment-1.json").exists()
 
 
@@ -1494,3 +1516,36 @@ def test_glossary_step_runs_in_parallel_with_visuals_and_a_failure_leaves_the_ru
             assert cw_run.run(d) == "done"
         assert sorted(reached) == ["glossary", "visuals"]
         assert "glossary" in cw_run.STEPS
+
+
+def test_fanout_visuals_scope_groups_and_render_concepts_without_picture_calls():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
+        with cw_testlib.StubLLM({}, delay=0.15) as stub:
+            d, meta = _two_group_dir(home, tmp, stub)
+            meta["route"] = "fanout"
+            stub.script = _scoped(concepts=[_submit({"concepts": [{**CONCEPT, "before": "a<b"}]})],
+                                  overview=[_submit({"overview": _overview()})],
+                                  group_0=[_group(0)], group_1=[_group(1)])
+            assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+            assert stub.peak_in_flight == 4
+            assert len(stub.requests) == 4
+            assert "1 | Edge |" not in _system_text(_requests_for(stub, "group-0")[0])
+            assert "a&lt;b" in cw_store.read_json(d / "visuals.json")["concepts"][0]["html"]
+            saved = cw_store.read_meta(d)
+            assert saved["steps"]["visuals"]["progress"] == {"done": 4, "total": 4}
+            assert len(saved["jobs"]) == 4
+            assert all(job["attempts"] == 1 for job in saved["jobs"])
+
+def test_fanout_keeps_overview_when_only_the_call_edges_need_repair():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:
+        with cw_testlib.StubLLM({}) as stub:
+            d, meta = _visuals_dir(home, tmp, stub)
+            meta["route"] = "fanout"
+            cw_store.write_json(d / "symdelta.json", NULL_SYMDELTA)
+            bad = {"overview": _overview(), "calls": [{"from": "foo.py:nope", "to": "foo.py:X", "state": "new"}]}
+            good = {"calls": [{"from": "foo.py:X", "to": "foo.py:b", "state": "new"}]}
+            stub.script = _scoped(overview=[_submit(bad), _submit(good)], group_0=[_group(0)])
+            assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+            assert cw_store.read_json(d / "visuals.json")["overview"]["title"] == "Foo changes"
+            assert (d / "symdelta.model.json").exists()
+            assert len(_requests_for(stub, "overview")) == 2

@@ -210,6 +210,10 @@ def run(cfg):
         if cfg.get("link_in") == "description":
             publish(cfg, url, status)
         status = wait_for(cfg, data["key"], data["id"])
+    if status == "timeout":
+        note("warning", "Wait expired before the walkthrough was ready. Check the linked page for progress.")
+    elif status in ("failed", "interrupted"):
+        note("warning", f"Walkthrough build {status}. Check the linked page for details.")
     write_outputs(url=url, status=status, head_sha=cfg["sha"])
     publish(cfg, url, status if cfg["wait"] else None)
     return 0

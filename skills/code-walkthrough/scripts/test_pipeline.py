@@ -433,6 +433,9 @@ def test_partial_builds_a_page_with_the_right_meta_id_and_touches_no_final_artif
         header = HUNK_HEADER.search(diff_text).group(1)
         (d / "raw.diff").write_text(diff_text)
         _batch_seed(d, header)
+        (d / "visuals.partial.json").write_text(json.dumps({
+            "concepts": [{"title": "Early concept", "before": "Old", "after": "New", "why": "Faster"}]
+        }))
         target = f"{base}...{head}"
 
         rc = pipeline.main(["partial", "--dir", str(d), "--repo", str(repo), "--base", base,
@@ -441,6 +444,8 @@ def test_partial_builds_a_page_with_the_right_meta_id_and_touches_no_final_artif
         assert rc == 0
         page = (d / "partial.html").read_text()
         assert "<!-- code-walkthrough:" in page
+        assert "Early concept" in page
+        assert not (d / "visuals.json").exists()
         state = json.loads((d / "partial" / "state.json").read_text())
         expected_id = f"cmp-{hashlib.sha256(target.encode()).hexdigest()[:8]}"
         assert state["meta"]["id"] == expected_id

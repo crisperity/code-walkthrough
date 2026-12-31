@@ -242,9 +242,11 @@ def test_claude_call_large_prompt_survives_stdin():
     cw_testlib.require_posix()
     with cw_testlib.temp_home() as tmp:
         script = {"sonnet": [cw_testlib.claude_result(result="ok")]}
+        script["sonnet"][0]["_cw_read_delay"] = 1.2
         with cw_testlib.fake_claude(tmp, script) as fc:
             big = "x" * 200_000
-            cw_llm.claude_call({"model": "sonnet"}, "sys", big, cwd=Path(tmp), tools="")
+            cw_llm.claude_call({"model": "sonnet", "_cancelled": lambda: False}, "sys", big,
+                               cwd=Path(tmp), tools="", timeout=5)
             assert fc.log()[-1]["stdin"] == big
 
 
@@ -430,6 +432,21 @@ def test_claude_call_timeout_kills_the_process_group():
             pid = fc.child_pid()
             assert pid, "the fake never spawned its child"
             _assert_dies(pid)
+
+
+@pytest.mark.parametrize("exit_parent", [False, True])
+def test_superseded_claude_call_stops_the_process_group(exit_parent):
+    cw_testlib.require_posix()
+    with cw_testlib.temp_home() as tmp:
+        script = {"sonnet": [cw_testlib.claude_delayed(
+            10, cw_testlib.claude_result(result="late"), spawn_child=True)]}
+        script["sonnet"][0]["_cw_exit_parent"] = exit_parent
+        with cw_testlib.fake_claude(tmp, script) as fc:
+            profile = {"model": "sonnet", "_cancelled": lambda: bool(fc.child_pid())}
+            error = _expect_llm_error(lambda: cw_llm.claude_call(
+                profile, "sys", "go", cwd=Path(tmp), tools="", timeout=5))
+            assert error.kind == "cancelled"
+            _assert_dies(fc.child_pid())
 
 
 def test_claude_call_concurrency_configure_one_serializes_calls():
@@ -880,3 +897,9 @@ def test_hosted_confine_prefix_argv_binds_only_the_users_own_config_dir(tmp_path
         "the store root is never bound"
     rw = {src for flag, src in binds if flag == "--bind"}
     assert rw == {str(d / "users" / "1" / "claude")}
+
+def test_superseded_job_never_reaches_provider():
+    with cw_testlib.StubLLM({}) as stub:
+        profile = {**stub.profile("m"), "_cancelled": lambda: True}
+        error = _expect_llm_error(lambda: cw_llm.chat(profile, [{"role": "user", "content": "hi"}]))
+        assert error.kind == "cancelled" and not stub.requests

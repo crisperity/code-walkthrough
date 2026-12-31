@@ -338,6 +338,8 @@ def cmd_partial(args):
                   "--walkthrough", str(partial_dir / "section-walkthrough.html"),
                   "--state", str(state_path), "--building"]
     render_cmd += _optional_data_flags(d, args.ticket_hint)
+    if "--visuals" not in render_cmd and (d / "visuals.partial.json").exists():
+        render_cmd += ["--visuals", str(d / "visuals.partial.json")]
     if args.explain:
         render_cmd.append("--explain")
     if args.title:

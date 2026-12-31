@@ -45,7 +45,7 @@ never overwrites an existing one; paste a profile in instead.
  },
  "roles": {"analysis": "claude", "prose": "claude", "visuals": "claude", "ask": "claude", "escalate": "proxy"},
  "max_concurrency": 4, "timeout_s": 300, "max_conversation_tokens": 200000,
- "small_diff_lines": 1500, "batch_max_lines": 400,
+ "small_diff_lines": 1500, "batch_max_lines": 400, "batch_max_count": 32, "visual_workers": 0,
  "trust": {"repos": ["owner/name"], "orgs": ["owner"]},
  "repos": {"owner/name": "/abs/path/to/existing/clone"}}
 ```
@@ -67,6 +67,18 @@ turns a usage total into `cost_usd`; no price table ships, since one would go st
 `trust.repos` and `trust.orgs` (both default to empty, matched case-insensitively) say where Full
 access may be offered (`trust.repos` also lets a repo clone without asking), see "Full access" and "Repos without a
 local clone". `repos` maps `owner/name` to an existing absolute directory and wins over the cache.
+
+Large builds schedule the longest batches first. The live splitter targets at most
+`batch_max_count` batches by raising the line budget for very large diffs. Whole files
+and character limits can produce more batches. `max_concurrency` limits provider calls
+across builds. Set `visual_workers` below that limit to reserve capacity during large
+visual passes. Zero uses the global limit. Restart the daemon after changing these limits.
+
+For timing, inspect `meta.json` in the walkthrough directory. Steps include `duration_ms`.
+Each `jobs` record includes the model, elapsed milliseconds, attempt count and individual
+calls with queue time, provider time, HTTP status when applicable, token counts and cache
+usage when reported. The daemon also logs these records as `cw_job` without prompts or
+diff content. Check queue time and rate limits before increasing concurrency.
 
 ## Index, switcher, installing as an app
 
@@ -127,8 +139,11 @@ holds copies of `analysis.json` and `raw.diff` the agent may read.
 
 Step `visuals` runs after the analysis and the background steps, authors the PR picture and one
 picture per group into `visuals.json`, and never fails the run: on error the step is marked
-`failed` and the page has no pictures. It skips when `visuals.json` already exists. All picture calls
-send the same system text and tools, and the first runs alone so the others can reuse its prompt cache.
+`failed` and the page has no pictures. It skips when `visuals.json` already exists. Small builds warm the shared prompt cache with the first call.
+Large builds run groups, concepts and overview concurrently. Each group gets its own files
+and notes. The renderer creates before-and-after cards from validated concept text.
+The live page publishes prose first and adds pictures as they pass validation.
+Find file searches paths and roles. Next unchecked jumps to an unmarked group.
 Step `glossary` runs in parallel with `visuals`, picks up to 12 terms of the page text into
 `glossary.json` (hover definitions on every prose block, merged with a reply's own terms) and is
 failure-isolated the same way.

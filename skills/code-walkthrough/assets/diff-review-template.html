@@ -270,6 +270,12 @@
      the default state grey said it twice and read as switched off; --accent is this page's
      interactive colour, so the control wears it whatever it says, and hover/press move the
      background instead. */
+  #cw-file-search{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-block:12px}
+  #cw-file-search :is(input,button){font:inherit;color:inherit;background:var(--panel2);
+    border:1px solid var(--muted);border-radius:6px;padding:6px 10px;min-height:44px}
+  #cw-file-search input{flex:1;min-width:min(100%,14rem)}
+  #cw-file-search button{cursor:pointer}
+  #cw-file-search button:disabled{opacity:.55;cursor:default}
   #cw-wrap-toggle,.vd-level-toggle{background:var(--panel2);border:1px solid var(--accent);
     color:var(--accent);border-radius:6px;padding:4px 10px;cursor:pointer;
     font:600 var(--fs-xs) system-ui;letter-spacing:.06em;text-transform:uppercase;
@@ -2219,7 +2225,7 @@ if(window.CW_LIVE){
   window.__vdSymbolSpan=(path,side,start,end)=>{
     let fallback=null;
     for(let line=start;line<=end;line++){
-      const rec=spanByLineKey.get(path+'\t'+side+'\t'+line);
+      const rec=lineRecord(path+'\t'+side+'\t'+line);
       if(!rec) continue;
       if(!fallback) fallback=rec.span;
       if(rec.meta.text[0]==='+'||rec.meta.text[0]==='-') return rec.span;
@@ -2513,9 +2519,30 @@ if(window.CW_LIVE){
   let openThreadAsk=null;
   const outcomeHooks={oidFor:()=>null,published:()=>{}};
 
+  // Index anchors in document order even for folded files. Navigation and threads
+  // can request a row synchronously, before the details toggle event fires.
+  const deferredLines=new WeakMap();
+  function lineRecord(key){
+    const rec=spanByLineKey.get(key);
+    if(rec) hydrateFile(rec.span.closest('details.hunk'));
+    return rec;
+  }
+  function hydrateFile(file){
+    const work=deferredLines.get(file);
+    if(!work) return;
+    deferredLines.delete(file);
+    for(const render of work) render();
+  }
   function wireLine(span,meta){
     meta.text=span.textContent; // capture verbatim (incl. leading +/-/space) before the badge/button change it -- this is anchor_text
     meta.lineKey=meta.path+'\t'+meta.side+'\t'+meta.line;
+    spanByLineKey.set(meta.lineKey,{span,meta});
+    lineMetaBySpan.set(span,meta);
+    const pending=deferredLines.get(span.closest('details.hunk'));
+    if(pending) pending.push(()=>decorateLine(span,meta));
+    else decorateLine(span,meta);
+  }
+  function decorateLine(span,meta){
     span.classList.add('dline');
     span.tabIndex=0;
     span.setAttribute('role','button');
@@ -2534,8 +2561,6 @@ if(window.CW_LIVE){
     plus.addEventListener('click',e=>{ e.stopPropagation(); if(gutterSwallow){ gutterSwallow=false; return; } open(e); });
     badge.addEventListener('click',e=>{ if(!onGutter) return; e.stopPropagation(); if(gutterSwallow){ gutterSwallow=false; return; } open(e); });
     span.appendChild(plus);
-    spanByLineKey.set(meta.lineKey,{span,meta});
-    lineMetaBySpan.set(span,meta);
     // Coarse-pointer (touch) tap: first tap on a line just reveals its "+" and clears whichever
     // other line had it revealed; the "+" click above (stopPropagation'd) is what actually opens
     // the draft, so a tap that only meant to select text never does.
@@ -2568,12 +2593,14 @@ if(window.CW_LIVE){
     const details=pre.closest('details.hunk');
     const pathEl=details&&details.querySelector('.hunk-path');
     const path=pathEl?pathEl.textContent.trim():'';
-    if(path&&details) detailsByPath.set(path,details);
     const header=pre.querySelector('span.h');
     const parsed=header&&parseHeader(header.textContent);
     if(!parsed) return; // header didn't parse: leave this hunk's lines uncommentable rather than numbering them wrongly
     const hunkId=path+'\t'+parsed.prefix; // byte-identical to state.py's hunks[].id: same (path, prefix) key
     let oldN=parsed.oldStart, newN=parsed.newStart;
+    // Capture original rows since adjacent pre elements can be merged after indexing.
+    const rows=[...pre.children];
+    const highlight=()=>{
     // Must run before the wireLine loop below: wireLine prepends a .dline-num badge element,
     // and rewriting innerHTML after that would wipe it out.
     if(window.hljs){
@@ -2581,7 +2608,7 @@ if(window.CW_LIVE){
       const ext=base.includes('.')?base.slice(base.lastIndexOf('.')+1):'';
       const lang=HLJS_LANG_BY_NAME[ext]||HLJS_LANG_BY_NAME[base];
       if(lang&&hljs.getLanguage(lang)){
-        for(const span of [...pre.children]){
+        for(const span of rows){
           if(span.classList.contains('h')) continue;
           const text=span.textContent;
           try{
@@ -2598,7 +2625,11 @@ if(window.CW_LIVE){
         }
       }
     }
-    for(const span of [...pre.children]){
+    };
+    const pending=deferredLines.get(details);
+    if(pending) pending.push(highlight);
+    else highlight();
+    for(const span of rows){
       // GitHub anchors a comment to one side of the diff: added/context lines are the new
       // file (RIGHT, numbered off newStart), removed lines are the old file (LEFT, off oldStart).
       if(span.classList.contains('c')){ wireLine(span,{path,line:newN,side:'RIGHT',order:docOrder++,hunkId}); oldN++; newN++; }
@@ -2914,7 +2945,7 @@ if(window.CW_LIVE){
     // Same stale-line guard as renderNotes() above: rec must stay undefined for a stale note,
     // so the dline-note class and the delete handler's focus target below inherit it from this
     // one check instead of needing their own.
-    const rec=n.stale?undefined:spanByLineKey.get(lineKey);
+    const rec=n.stale?undefined:lineRecord(lineKey);
     const d=document.createElement('div');
     d.className='fb-item'+(rec?' dline-note':'')+(n.stale?' stale':'')+(n.reply_to?' reply':'')
       +(n.state==='draft'&&n.origin==='local'?' fb-own-draft':'');
@@ -3687,6 +3718,8 @@ if(window.CW_LIVE){
 
     for(const [key,rec] of spanByLineKey){
       const notesHere=byLine.get(key)||[];
+      if(notesHere.length) hydrateFile(rec.span.closest('details.hunk'));
+      if(!notesHere.length&&!rec.span.classList.contains('has-comment')) continue;
       placeAfter(rec.span,elementsForThreads(notesHere,byIdAll));
       rec.span.classList.toggle('has-comment',notesHere.length>0);
     }
@@ -4167,7 +4200,7 @@ if(window.CW_LIVE){
         row.addEventListener('click',()=>{
           dlg.close();
           const rec=rowById.get(n.id);
-          const target=rec?rec.el:(spanByLineKey.get(n.path+'\t'+n.side+'\t'+n.line)||{}).span;
+          const target=rec?rec.el:(lineRecord(n.path+'\t'+n.side+'\t'+n.line)||{}).span;
           if(target){ openAncestorDetails(target); target.focus(); }
         });
         li.appendChild(row);
@@ -4508,7 +4541,7 @@ if(window.CW_LIVE){
         return last&&!last.closest('.hr-lo,.hr-thread-resolved')?last:null;
       }
       if(anchor.kind==='line'){
-        const rec=spanByLineKey.get(anchor.path+'\t'+anchor.side+'\t'+(anchor.end_line||anchor.line));
+        const rec=lineRecord(anchor.path+'\t'+anchor.side+'\t'+(anchor.end_line||anchor.line));
         return rec&&rec.span;
       }
       const idx=blockIndex();
@@ -4527,7 +4560,7 @@ if(window.CW_LIVE){
     function directDraftFor(anchor){
       if(!anchor||anchor.kind!=='line'||!anchor.path||!anchor.side||!anchor.line) return null;
       return text=>{
-        const rec=spanByLineKey.get(anchor.path+'\t'+anchor.side+'\t'+anchor.line);
+        const rec=lineRecord(anchor.path+'\t'+anchor.side+'\t'+anchor.line);
         const m=rec?rec.meta:{};
         const note=newDraft({
           path:anchor.path,line:anchor.line,side:anchor.side,end_line:anchor.end_line||null,
@@ -4593,7 +4626,7 @@ if(window.CW_LIVE){
     }
 
     function lineComposerOpts(anchor){
-      const rec=spanByLineKey.get(anchor.path+'\t'+anchor.side+'\t'+anchor.line);
+      const rec=lineRecord(anchor.path+'\t'+anchor.side+'\t'+anchor.line);
       const first=rec&&rec.meta.text?rec.meta.text[0]:' ';
       const kind=anchor.side==='LEFT'?'removed (old file)':first==='+'?'added':'context';
       const lines=anchor.end_line?'Lines '+anchor.line+'-'+anchor.end_line:'Line '+anchor.line;
@@ -4938,7 +4971,7 @@ if(window.CW_LIVE){
       const order=Math.max(0,...state.notes.map(x=>x.order||0))+1;
       let extra={order};
       if(tg.kind==='new'){
-        const rec=spanByLineKey.get(f.path+'\t'+f.side+'\t'+f.line);
+        const rec=lineRecord(f.path+'\t'+f.side+'\t'+f.line);
         const m=rec?rec.meta:{};
         extra={hunk_id:f.hunk_id||m.hunkId||null,anchor_text:m.text||'',anchor_line:f.line,
           order:m.order!=null?m.order:order};
@@ -5293,7 +5326,7 @@ if(window.CW_LIVE){
     const dcPosted=new Set();
     const dcItems=o=>{ const c=o.payload&&o.payload.comments; return Array.isArray(c)?c:[]; };
     const dcId=(o,i)=>'n-'+String(o.oid).replace(/[^0-9a-fA-F]/g,'').slice(0,32)+'-'+i;
-    const dcRec=c=>spanByLineKey.get(c.path+'\t'+(c.side==='LEFT'?'LEFT':'RIGHT')+'\t'+c.line);
+    const dcRec=c=>lineRecord(c.path+'\t'+(c.side==='LEFT'?'LEFT':'RIGHT')+'\t'+c.line);
 
     function materialiseDrafts(o){
       if(o.outcome!=='draft_comments'||o.state!=='applied') return;
@@ -5729,11 +5762,11 @@ if(window.CW_LIVE){
       const h=p.ref;
       if(h.kind==='line'){
         const key=n=>h.path+'\t'+h.side+'\t'+n;
-        const rec=spanByLineKey.get(key(h.line));
+        const rec=lineRecord(key(h.line));
         let quote=p.body;
         if(!quote){
           const rows=[];
-          for(let n=h.line;n<=refEnd(h);n++){ const r=spanByLineKey.get(key(n)); if(r) rows.push(r.meta.text); }
+          for(let n=h.line;n<=refEnd(h);n++){ const r=lineRecord(key(n)); if(r) rows.push(r.meta.text); }
           quote=rows.join('\n')||h.path+':'+h.line;
         }
         return {kind:'line',path:h.path,side:h.side,line:h.line,end_line:h.end_line,
@@ -5754,7 +5787,7 @@ if(window.CW_LIVE){
       const wrap=mk('span','cw-ref-lines diff'), key=n=>a.path+'\t'+a.side+'\t'+n;
       let found=false;
       for(let n=a.line;n<=refEnd(a);n++){
-        const rec=spanByLineKey.get(key(n));
+        const rec=lineRecord(key(n));
         if(!rec) continue;
         found=true;
         const f=rec.meta.text[0], row=mk('span',f==='+'?'a':f==='-'?'d':'c');
@@ -6033,7 +6066,7 @@ if(window.CW_LIVE){
       if(a.kind!=='line') return [placementFor(a)].filter(Boolean);
       const out=[];
       for(let n=a.line;n<=refEnd(a);n++){
-        const rec=spanByLineKey.get(a.path+'\t'+a.side+'\t'+n);
+        const rec=lineRecord(a.path+'\t'+a.side+'\t'+n);
         if(rec) out.push(rec.span);
       }
       return out;
@@ -6455,7 +6488,7 @@ if(window.CW_LIVE){
       const byId=new Map(state.notes.map(x=>[x.id,x]));
       const root=groupThreads(orderThreaded(state.notes),byId).find(g=>g.notes.includes(n)).root;
       const el=(rowById.get(n.id)||{}).el||(threadWrapByRoot.get(root.id)||{}).el||strayCardByRoot.get(root.id)
-        ||(spanByLineKey.get(n.path+'\t'+n.side+'\t'+n.line)||{}).span;
+        ||(lineRecord(n.path+'\t'+n.side+'\t'+n.line)||{}).span;
       if(!el) return;
       if(sheetQ.matches) setSheet('collapsed');
       revealEl(el);
@@ -6676,7 +6709,7 @@ if(window.CW_LIVE){
       if(composerBusy()) return;
       const [lo,hi]=a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_PRECEDING?[b,a]:[a,b];
       const anchor=lineRangeAnchor(lo,hi);
-      const rec=spanByLineKey.get(anchor.path+'\t'+anchor.side+'\t'+(anchor.end_line||anchor.line));
+      const rec=lineRecord(anchor.path+'\t'+anchor.side+'\t'+(anchor.end_line||anchor.line));
       setRowRange(lo,hi);
       window.getSelection().removeAllRanges();
       hideSelBar();
@@ -6740,7 +6773,7 @@ if(window.CW_LIVE){
     rootEl.classList.add('cw-gutter');
 
     onGutter=(meta,e)=>{
-      const span=spanByLineKey.get(meta.lineKey).span;
+      const span=lineRecord(meta.lineKey).span;
       if(e&&e.shiftKey&&gutterAnchor&&gutterAnchor!==span&&gutterAnchor.parentNode===span.parentNode){
         commentRange(gutterAnchor,span);
         return;
@@ -6840,7 +6873,55 @@ if(window.CW_LIVE){
     loadQa();
   }
 
+  document.querySelectorAll('details.hunk').forEach(file=>{
+    const path=file.querySelector('.hunk-path')?.textContent.trim();
+    if(path) detailsByPath.set(path,file);
+    if(file.open) return;
+    deferredLines.set(file,[]);
+    file.addEventListener('toggle',()=>{ if(file.open) hydrateFile(file); });
+  });
   document.querySelectorAll('pre.diff').forEach(wireHunk);
+
+  const controls=$('wt-ctl');
+  if(controls&&detailsByPath.size>1){
+    const search=document.createElement('search');
+    search.id='cw-file-search';
+    search.innerHTML='<label for="cw-find-file">Find file</label><input id="cw-find-file" type="search" placeholder="Path or role">'+
+      '<output aria-live="polite"></output><button type="button">Next match</button><button type="button">Next unchecked</button>';
+    controls.parentElement.after(search);
+    const input=search.querySelector('input'), output=search.querySelector('output');
+    const [jump,next]=search.querySelectorAll('button');
+    const files=[...detailsByPath].map(([path,file])=>({file,
+      text:(path+' '+(file.querySelector('.hunk-note:not(.hunk-note-hunk)')?.textContent||'')).toLowerCase()}));
+    let matches=[],cursor=0;
+    function filterFiles(){
+      const query=input.value.trim().toLowerCase();
+      matches=files.filter(item=>item.text.includes(query));
+      cursor=0;
+      output.textContent=matches.length+' / '+files.length;
+      jump.disabled=!matches.length;
+    }
+    input.addEventListener('input',filterFiles);
+    filterFiles();
+    jump.onclick=()=>{
+      const {file}=matches[cursor];
+      hydrateFile(file);
+      file.open=true;
+      file.scrollIntoView({block:'center'});
+      file.querySelector('summary')?.focus({preventScroll:true});
+      output.textContent=(cursor+1)+' of '+matches.length;
+      cursor=(cursor+1)%matches.length;
+    };
+    input.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); jump.click(); } });
+    next.hidden=!groupHeads().length;
+    next.onclick=()=>{
+      const keys=groupKeys(), heads=groupHeads().filter((h,i)=>!groupMarks[keys[i]]);
+      const target=heads.find(h=>h.getBoundingClientRect().top>innerHeight/2+2)||heads[0];
+      if(!target){ output.textContent='All checked'; return; }
+      target.scrollIntoView({block:'center'});
+      target.querySelector('button')?.focus({preventScroll:true});
+    };
+  }
   wireCommentsPanel();
   wireResolutionDialog();
   if(window.CW_LIVE) wireAsk();
@@ -7077,7 +7158,9 @@ armCtxHint();
       const el=ensureBanner();
       const parts=['Live','\u00b7 '+liveStatus];
       const running=runningStepName();
-      if(running) parts.push('\u00b7 '+running);
+      const progress=liveSteps.visuals?.status==='running'&&liveSteps.visuals.progress;
+      if(progress) parts.push('· visuals '+progress.done+'/'+progress.total);
+      if(running&&!(progress&&running==='visuals')) parts.push('\u00b7 '+running);
       parts.push('\u00b7 batches '+(liveBatches.done||0)+'/'+(liveBatches.total||0));
       const prompt=liveTotal.prompt_tokens||0, completion=liveTotal.completion_tokens||0;
       parts.push('\u00b7 '+(prompt+completion)+' tokens');
@@ -7092,7 +7175,8 @@ armCtxHint();
       el.classList.toggle('failed',failed);
       const dot=document.createElement('span'); dot.className='cw-live-dot'; dot.setAttribute('aria-hidden','true');
       let label=liveStatus;
-      if(running) label+=' \u00b7 '+running.split('-')[0]+' '+(liveBatches.done||0)+'/'+(liveBatches.total||0);
+      if(progress) label+=' · visuals '+progress.done+'/'+progress.total;
+      else if(running) label+=' \u00b7 '+running.split('-')[0]+' '+(liveBatches.done||0)+'/'+(liveBatches.total||0);
       el.firstChild.replaceChildren(dot);
       el.firstChild.title=label; el.firstChild.setAttribute('aria-label','Live status: '+label);
       el.lastChild.textContent=text;
@@ -7136,8 +7220,18 @@ armCtxHint();
 
     function scrollKey(){ return 'cw-scroll:'+LIVE.key+'/'+LIVE.id; }
 
+    const filePath=file=>file?.querySelector('.hunk-path')?.textContent.trim();
     function doReload(){
-      try{ sessionStorage.setItem(scrollKey(), String(window.scrollY)); }catch(e){}
+      try{
+        const files=[...document.querySelectorAll('details.hunk')];
+        const anchor=files.find(f=>f.getBoundingClientRect().bottom>0&&f.getBoundingClientRect().top<innerHeight);
+        const focus=document.activeElement;
+        sessionStorage.setItem(scrollKey(),JSON.stringify({
+          y:window.scrollY, open:files.filter(f=>f.open).map(filePath), paths:files.map(filePath),
+          anchor:filePath(anchor), top:anchor?.getBoundingClientRect().top,
+          id:focus?.id, file:filePath(focus?.closest('details.hunk')), line:focus?.getAttribute('aria-label')
+        }));
+      }catch(e){}
       const flushed=window.__cwFlushPendingPut ? window.__cwFlushPendingPut() : Promise.resolve();
       const timeout=new Promise(resolve=>setTimeout(resolve,1500));
       Promise.race([flushed,timeout]).then(()=>location.reload());
@@ -7216,7 +7310,17 @@ armCtxHint();
       const saved=sessionStorage.getItem(key);
       if(saved!=null){
         sessionStorage.removeItem(key);
-        window.scrollTo(0,+saved||0);
+        const view=JSON.parse(saved);
+        const files=new Map([...document.querySelectorAll('details.hunk')].map(f=>[filePath(f),f]));
+        const open=new Set(view.open);
+        for(const path of view.paths||[]) if(files.has(path)) files.get(path).open=open.has(path);
+        const anchor=files.get(view.anchor), file=files.get(view.file);
+        requestAnimationFrame(()=>{
+          const focus=document.getElementById(view.id)||file&&(
+            [...file.querySelectorAll('[aria-label]')].find(el=>el.getAttribute('aria-label')===view.line)||file.querySelector('summary'));
+          focus?.focus({preventScroll:true});
+          window.scrollTo(0,anchor?window.scrollY+anchor.getBoundingClientRect().top-view.top:view.y||+saved||0);
+        });
       }
     }catch(e){}
 
@@ -7237,7 +7341,7 @@ armCtxHint();
     es.addEventListener('step',e=>{
       const data=JSON.parse(e.data);
       if(data.name==='run'&&(data.status==='done'||data.status==='failed')) liveStatus=data.status;
-      liveSteps=Object.assign({},liveSteps,{[data.name]:{status:data.status,error:data.error,remedy:data.remedy}});
+      liveSteps=Object.assign({},liveSteps,{[data.name]:{status:data.status,error:data.error,remedy:data.remedy,progress:data.progress}});
       if(data.error) liveError=data.error;
       if(data.remedy) liveRemedy=data.remedy;
       if(data.batches) liveBatches=data.batches;

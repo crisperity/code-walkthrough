@@ -191,7 +191,8 @@ def _page_name(meta):
 
 def _steps_public(meta):
     return {
-        name: {"status": step.get("status"), "error": step.get("error"), "remedy": step.get("remedy")}
+        name: {"status": step.get("status"), "error": step.get("error"), "remedy": step.get("remedy"),
+               **{k: step[k] for k in ("progress", "duration_ms") if k in step}}
         for name, step in (meta.get("steps") or {}).items()
     }
 
@@ -316,8 +317,15 @@ def _tool_walkthrough_start(daemon, args, ci=None):
         if ci:
             daemon._ci_seen[str(d)] = max(daemon._ci_seen.get(str(d), 0), ci[2])
         if ci and daemon.is_running(d) and meta.get("head") != args["head"]:
+            if not _ci_stale(daemon, d, ci, args["head"]):
+                # Persist only the verified request. Recovery rechecks trust and the live PR head.
+                cw_store.write_json(d / "ci-next.json", {"repo": ci[0], "pr": ci[1], "head": args["head"]})
             daemon._ci_next[str(d)] = ci[:2]
         elif meta.get("status") == "building" and not daemon.is_running(d):
+            # Atomically claim the follow-up. It remains recoverable until the
+            # replacement finishes, without cancelling the replacement itself.
+            if (d / "ci-next.json").exists():
+                (d / "ci-next.json").replace(d / "ci-active.json")
             daemon.start_run(key, wid, d)
         queued = verify or str(d) in daemon._ci_next
     if verify:
@@ -2715,9 +2723,24 @@ class Daemon:
             return None
         with START_LOCK:
             note = self._ci_next.pop(str(d), None)
+            if (d / "ci-active.json").exists() and (cw_store.read_meta(d) or {}).get("status") in ("done", "failed"):
+                try:
+                    (d / "ci-active.json").unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"CI marker cleanup failed: {exc}", file=sys.stderr)
             with self._run_threads_lock:
                 self._run_threads.discard(str(d))
         return note
+
+    def recover_ci(self):
+        for d in _iter_walkthrough_dirs():
+            pending = (cw_store.read_json(d / "ci-next.json", default=None)
+                       or cw_store.read_json(d / "ci-active.json", default=None))
+            if not isinstance(pending, dict):
+                continue
+            meta = cw_store.read_meta(d) or {}
+            if pending.get("repo") == meta.get("gh_repo") and pending.get("pr") == meta.get("pr") and meta.get("pr"):
+                self._ci_verify(d, meta["gh_repo"], meta["pr"])
 
     def _ci_verify(self, d, gh_repo, pr):
         """Re-reads the PR head for a request that looked stale, in a thread: the caller waits on nothing."""
@@ -2735,10 +2758,17 @@ class Daemon:
                 if cw_agent.trusted_by({"gh_repo": gh_repo}, cw_store.load_config()) is None:
                     return
                 checked = time.monotonic()
+                markers = {path: cw_store.read_json(path) for path in (d / "ci-next.json", d / "ci-active.json")}
                 args = _ci_args(gh_repo, pr)
-                meta = cw_store.read_meta(d) or {}
-                if meta.get("head") == args["head"] and meta.get("status") == "done":
-                    return
+                with START_LOCK:
+                    meta = cw_store.read_meta(d) or {}
+                    if meta.get("head") == args["head"] and meta.get("status") == "done":
+                        if (not self.is_running(d) and str(d) not in self._ci_next
+                                and checked >= self._ci_seen.get(str(d), 0)):
+                            for path, marker in markers.items():
+                                if marker and cw_store.read_json(path) == marker:
+                                    path.unlink(missing_ok=True)
+                        return
                 _tool_walkthrough_start(self, args, ci=(gh_repo, pr, checked))
                 return
             except Exception as e:
@@ -3176,6 +3206,8 @@ def _serve():
         idle_s = int(os.environ.get("CW_IDLE_S", 2700)) or None  # 0: never exit on idle (always-on service)
         daemon = Daemon(idle_s=idle_s, write_server_json=True)
         daemon.start()
+        if daemon.hosted:
+            daemon.recover_ci()
         daemon.wait_stopped()
     finally:
         lock.close()
