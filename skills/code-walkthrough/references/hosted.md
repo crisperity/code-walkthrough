@@ -168,6 +168,12 @@ fail the step. With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` u
 done, failed, superseded or the wait ends (`wait-minutes`, default 20), then writes the comment.
 The Action's outputs are `url`, `status` and `head-sha`.
 
+With `link-in: description` (default `comment`) the Action posts no comment and keeps one line at
+the top of the PR description instead. With `wait`, the line shows the link alone when done, adds
+`(latest build failed)` after a failed or interrupted build, and `(updating)` while the build is
+unfinished. Without `wait` it is the plain link. If the server takes no build for a new push (rate
+limit, unreachable, error), an existing line gets `(latest build failed)`. `comment: "false"` turns off writing in both modes.
+
 `server-url` must be `https://` (plain `http` only for `localhost` and `127.0.0.1`), and the Action
 does not follow redirects on calls to the server, so the secret only goes to the server named.
 

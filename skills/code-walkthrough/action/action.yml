@@ -1,5 +1,5 @@
 name: Code walkthrough
-description: Build a code walkthrough for a pull request on a hosted code-walkthrough server and link it in a sticky PR comment.
+description: Build a code walkthrough for a pull request on a hosted code-walkthrough server and link it in a sticky PR comment or the PR description.
 inputs:
   server-url:
     description: Base URL of the hosted code-walkthrough server.
@@ -23,8 +23,11 @@ inputs:
     description: How long to wait before commenting with the current status.
     default: "20"
   comment:
-    description: Post the sticky PR comment (uses github.token, needs pull-requests write).
+    description: Write the link to the PR, see link-in (uses github.token, needs pull-requests write).
     default: "true"
+  link-in:
+    description: Where the link goes, "comment" (sticky PR comment) or "description" (top line of the PR description).
+    default: comment
 outputs:
   url:
     description: Walkthrough URL.
@@ -49,6 +52,7 @@ runs:
         CW_WAIT: ${{ inputs.wait }}
         CW_WAIT_MINUTES: ${{ inputs.wait-minutes }}
         CW_COMMENT: ${{ inputs.comment }}
+        CW_LINK_IN: ${{ inputs.link-in }}
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         echo "::add-mask::$CW_SECRET"

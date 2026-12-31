@@ -1,4 +1,4 @@
-"""Request a hosted walkthrough for a PR and keep one sticky comment with its link. Stdlib only; inputs come from env."""
+"""Request a hosted walkthrough for a PR and link it in one sticky comment or the PR description. Stdlib only; inputs come from env."""
 
 import json
 import os
@@ -14,6 +14,10 @@ BOT = "github-actions[bot]"
 POLL_SECONDS = 15
 RETRY_CODES = (502, 503, 504, 524)
 ATTEMPTS = 4
+SUFFIXES = {"done": "", "failed": " (latest build failed)", "interrupted": " (latest build failed)"}
+UPDATING = " (updating)"
+OWN_LINE = re.compile(r"^📖 \[Code walkthrough\]\(([^()\s]+)\)(?: \(latest build failed\)| \(updating\))? "
+                      + re.escape(MARKER) + r"(?=\r?\n|\Z)", re.MULTILINE)
 SLEEP = time.sleep
 NOW = time.monotonic
 
@@ -136,10 +140,57 @@ def upsert_comment(cfg, url, status):
         gh(cfg, "POST", f"{base}/{cfg['pr']}/comments", {"body": body})
 
 
+def with_line(body, line):
+    """`body` with our one line at the top; the author's own text is never altered."""
+    nl = "\r\n" if "\r\n" in body else "\n"
+    m = OWN_LINE.search(body)
+    if m and m.start() == 0:
+        return line + body[m.end():]
+    if m:
+        end = body.find("\n", m.end())
+        body = body[:m.start()] + (body[end + 1:] if end >= 0 else "")
+    return line + nl + nl + body if body else line
+
+
+def update_description(cfg, url, status):
+    """`status` is None without wait: no later run would clear a suffix. `url` None re-marks an existing line only."""
+    pull_url = f"{cfg['api']}/repos/{cfg['repo']}/pulls/{cfg['pr']}"
+    pull = gh(cfg, "GET", pull_url)[0]
+    if pull["head"]["sha"] != cfg["sha"]:
+        return
+    suffix = SUFFIXES.get(status, UPDATING) if status else ""
+    old = pull["body"] or ""
+    if url is None:
+        m = OWN_LINE.search(old)
+        if not m:
+            return
+        url = m.group(1)
+    new = with_line(old, f"📖 [Code walkthrough]({url}){suffix} {MARKER}")
+    if new != old:
+        gh(cfg, "PATCH", pull_url, {"body": new})
+
+
+def publish(cfg, url, status):
+    if not cfg["comment"] or status == "superseded":
+        return
+    in_description = cfg.get("link_in") == "description"
+    try:
+        (update_description if in_description else upsert_comment)(cfg, url, status)
+    except (GHError, LookupError, TypeError) as e:
+        note("warning", f"could not update the PR {'description' if in_description else 'comment'}: {e}")
+
+
+def mark_unbuilt(cfg):
+    """No build for this head, and the run that wrote "(updating)" may be cancelled: nothing else would clear it."""
+    if cfg.get("link_in") == "description":
+        publish(cfg, None, "failed")
+
+
 def run(cfg):
     res = post_build(cfg)
     if res is None:
         note("warning", "code-walkthrough server unreachable; skipping")
+        mark_unbuilt(cfg)
         return 0
     code, data = res
     if code == 409:
@@ -148,19 +199,19 @@ def run(cfg):
         return 0
     if code == 429:
         note("warning", "code-walkthrough rate limit reached; skipping")
+        mark_unbuilt(cfg)
         return 0
     if code != 202:
         note("error", f"code-walkthrough server answered {code}: {data.get('error')} {data.get('remedy', '')}".strip())
+        mark_unbuilt(cfg)
         return 1
     url, status = data["url"], data["status"]
     if cfg["wait"]:
+        if cfg.get("link_in") == "description":
+            publish(cfg, url, status)
         status = wait_for(cfg, data["key"], data["id"])
     write_outputs(url=url, status=status, head_sha=cfg["sha"])
-    if cfg["comment"] and status != "superseded":
-        try:
-            upsert_comment(cfg, url, status if cfg["wait"] else None)
-        except (GHError, LookupError, TypeError) as e:
-            note("warning", f"could not update the PR comment: {e}")
+    publish(cfg, url, status if cfg["wait"] else None)
     return 0
 
 
@@ -169,6 +220,9 @@ def config(env):
     url = urllib.parse.urlsplit(server)
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1")):
         sys.exit("::error::server-url must be https://")
+    link_in = env.get("CW_LINK_IN") or "comment"
+    if link_in not in ("comment", "description"):
+        sys.exit("::error::link-in must be comment or description")
     return {
         "server": server,
         "secret": env["CW_SECRET"],
@@ -178,6 +232,7 @@ def config(env):
         "wait": env.get("CW_WAIT") == "true",
         "wait_minutes": float(env.get("CW_WAIT_MINUTES") or 20),
         "comment": env.get("CW_COMMENT", "true") == "true",
+        "link_in": link_in,
         "gh_token": env.get("GITHUB_TOKEN", ""),
         "api": env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
     }

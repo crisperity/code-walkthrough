@@ -66,6 +66,7 @@ def status(st, head=SHA):
 class Env:
     def __init__(self, tmp_path, monkeypatch, cw_handler, comments=None, pr_head=SHA):
         self.write_code = 201
+        self.body = ""
         self.comments = comments if comments is not None else {"": []}  # page query -> list
         self.out = tmp_path / "out"
         self.out.touch()
@@ -79,7 +80,9 @@ class Env:
     def github(self, method, path, body, pr_head):
         u = urlsplit(path)
         if u.path.endswith("/pulls/7"):
-            return 200, {"head": {"sha": pr_head}}, {}
+            if method == "PATCH":
+                self.body = body["body"]
+            return 200, {"head": {"sha": pr_head}, "body": self.body}, {}
         if method == "GET":
             page = parse_qs(u.query).get("page", [""])[0]
             link = {"Link": f'<{self.gh.url}{u.path}?per_page=100&page=2>; rel="next"'} if page == "" and "2" in self.comments else {}
@@ -213,3 +216,82 @@ def test_5xx_is_retried_until_accepted(tmp_path, monkeypatch):
     e = Env(tmp_path, monkeypatch, lambda m, p, b: posts() if m == "POST" else status("done"))
     assert e.run() == 0
     assert e.cw.methods("/api/ci/build").count("POST") == 3 and len(e.written()) == 1
+
+
+PLAIN = f"📖 [Code walkthrough](http://cw/w/1) {cw_action.MARKER}"
+UPDATING = PLAIN.replace(") <", ") (updating) <")
+FAILED = PLAIN.replace(") <", ") (latest build failed) <")
+
+
+def describe(tmp_path, monkeypatch, body, st="done", **kw):
+    e = make(tmp_path, monkeypatch, lambda: status(st), **kw)
+    e.body = body
+    return e
+
+
+def bodies(e):
+    assert all(m == "PATCH" and p.endswith("/pulls/7") for m, p, _ in e.written())
+    return [b["body"] for *_, b in e.written()]
+
+
+@pytest.mark.parametrize("st, final", [("done", PLAIN), ("failed", FAILED), ("interrupted", FAILED)])
+def test_description_shows_updating_then_the_result(tmp_path, monkeypatch, st, final):
+    e = describe(tmp_path, monkeypatch, "Text", st)
+    assert e.run(link_in="description") == 0
+    assert bodies(e) == [UPDATING + "\n\nText", final + "\n\nText"]
+
+
+def test_description_without_wait_is_the_plain_link_and_rerun_writes_nothing(tmp_path, monkeypatch):
+    e = describe(tmp_path, monkeypatch, None)
+    e.run(link_in="description", wait=False)
+    e.run(link_in="description", wait=False)
+    assert bodies(e) == [PLAIN]
+
+
+@pytest.mark.parametrize("before, after", [
+    ("", PLAIN),
+    ("a\r\nb\r\n", PLAIN + "\r\n\r\na\r\nb\r\n"),
+    (f"see {cw_action.MARKER}\n{PLAIN} mine\n", f"{PLAIN}\n\nsee {cw_action.MARKER}\n{PLAIN} mine\n"),
+    (UPDATING + "\r\n\r\nText  \n", PLAIN + "\r\n\r\nText  \n"),
+    (f"Intro\r\n{FAILED}\r\nMore", PLAIN + "\r\n\r\nIntro\r\nMore"),
+    (f"Intro\n{FAILED}", PLAIN + "\n\nIntro\n"),
+])
+def test_description_line_placement(before, after):
+    assert cw_action.with_line(before, PLAIN) == after
+
+
+def test_description_of_a_moved_head_is_left_alone(tmp_path, monkeypatch):
+    e = describe(tmp_path, monkeypatch, "newer", pr_head=OLD)
+    assert e.run(link_in="description", wait=False) == 0
+    assert e.written() == []
+
+
+def test_superseded_leaves_the_newer_line(tmp_path, monkeypatch):
+    e = describe(tmp_path, monkeypatch, "Text")
+
+    def moved(*_):
+        e.body = "newer"
+        return "superseded"
+
+    monkeypatch.setattr(cw_action, "wait_for", moved)
+    e.run(link_in="description")
+    assert e.body == "newer" and len(e.written()) == 1
+
+
+def test_link_in_config():
+    env = {"CW_SERVER": "https://cw", "CW_SECRET": "s", "CW_REPO": "o/r", "CW_PR": "7", "CW_HEAD_SHA": SHA}
+    assert cw_action.config(env)["link_in"] == "comment"
+    with pytest.raises(SystemExit, match="::error::link-in"):
+        cw_action.config({**env, "CW_LINK_IN": "body"})
+
+
+@pytest.mark.parametrize("code", [429, 503, 401])
+def test_no_build_marks_only_an_existing_line_failed(tmp_path, monkeypatch, code):
+    e = make(tmp_path, monkeypatch, lambda: status("done"), post=(code, {}, {}))
+    e.body = "author text"
+    e.run(link_in="description")
+    assert e.written() == []
+
+    e.body = f"📖 [Code walkthrough](http://cw/w/0) (updating) {cw_action.MARKER}\n\nauthor text"
+    e.run(link_in="description")
+    assert e.body == f"📖 [Code walkthrough](http://cw/w/0) (latest build failed) {cw_action.MARKER}\n\nauthor text"
