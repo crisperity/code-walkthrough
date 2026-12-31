@@ -905,3 +905,38 @@ def test_superseded_job_never_reaches_provider():
         profile = {**stub.profile("m"), "_cancelled": lambda: True}
         error = _expect_llm_error(lambda: cw_llm.chat(profile, [{"role": "user", "content": "hi"}]))
         assert error.kind == "cancelled" and not stub.requests
+
+
+def test_provider_window_throttles_and_recovers(monkeypatch):
+    clock = [10]
+    monkeypatch.setattr(cw_llm.time, "monotonic", lambda: clock[0])
+    window = cw_llm._ProviderWindow(8)
+    for _ in range(2):
+        window.enter(None)
+    for _ in range(2):
+        window.leave(429, 5)
+    assert window.limit == 4
+    with pytest.raises(cw_llm.LLMError, match="superseded"):
+        window.enter(lambda: True)
+    clock[0] += 5
+    for _ in range(8):
+        window.enter(None)
+        window.leave(200, 0)
+    assert window.limit == 5 and window.active == 0
+
+
+def test_output_limit_counts_truncated_usage_without_replaying_or_executing_partial_calls():
+    cut = cw_testlib.tool_call("ping", {"text": "oversized"})
+    cut["choices"][0]["finish_reason"] = "length"
+    usage = []
+    with cw_testlib.StubLLM({"m": [cut, cw_testlib.tool_call("ping", {"text": "ok"})]}) as stub:
+        result = cw_llm.run_tools(stub.profile("m", max_completion_tokens=8192),
+                                  [{"role": "user", "content": "hello"}], PING_TOOLS,
+                                  {"ping": lambda args: cw_llm.Done(args["text"])}, on_usage=usage.append)
+        assert result == "ok" and len(usage) == 2
+        assert all(req["max_completion_tokens"] == 8192 for req in stub.requests)
+        assert "oversized" not in json.dumps(stub.requests[1])
+    with cw_testlib.StubLLM({"m": [cut]}) as stub:
+        with pytest.raises(cw_llm.LLMError, match="truncated twice"):
+            cw_llm.run_tools(stub.profile("m"), [], PING_TOOLS, {})
+        assert stub.count("m") == 2 and "max_completion_tokens" not in stub.requests[0]

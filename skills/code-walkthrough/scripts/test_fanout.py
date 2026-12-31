@@ -300,3 +300,9 @@ def test_batch_counts_a_withheld_file_at_its_stubbed_size():
     golden = "diff --git a/x.golden.xml b/x.golden.xml\n--- a/x.golden.xml\n+++ b/x.golden.xml\n@@ -1,1 +1,1 @@\n+" + "g" * 5000 + "\n"
     chunks = [("x.golden.xml", golden), ("a.py", _plain("a.py"))]
     assert len(batch(chunks, max_lines=1000, max_batches=1, max_chars=1000)) == 1
+
+
+def test_token_budget_survives_line_rebalancing():
+    chunks = [(name, _file_diff(name, 2)) for name in ("a.py", "b.py")]
+    assert batch(chunks, 400, 1) == [chunks]
+    assert batch(chunks, 400, 1, max_tokens=450) == [[chunks[0]], [chunks[1]]]

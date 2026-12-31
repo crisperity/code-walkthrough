@@ -1559,3 +1559,79 @@ def test_fanout_keeps_overview_when_only_the_call_edges_need_repair():
             assert cw_store.read_json(d / "visuals.json")["overview"]["title"] == "Foo changes"
             assert (d / "symdelta.model.json").exists()
             assert len(_requests_for(stub, "overview")) == 2
+
+
+def test_repair_only_rejected_notes_and_resume_after_rebatching(tmp_path):
+    repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "alpha_count = 1\n", "b.py": "beta_size = 1\n"},
+                                           {"a.py": "alpha_count = 2\n", "b.py": "beta_size = 2\n"})
+    d, manifest = _prepare_batches(tmp_path, repo, base, head, max_lines=1000)
+    entry, = manifest
+    fragment = _passing_fragment(cw_store.read_json(Path(entry["seed"])))
+    a, b = fragment["files"]
+    a["hunks"][0]["note"] = "Increase alpha_count"
+    b["hunks"][0]["note"] = "Increase unrelated_value"
+    corrected = {"files": [{**f, "role": "overwrite", "hunks": [
+        {**f["hunks"][0], "note": "Increase beta_size"}]} for f in (a, b)]}
+    with cw_testlib.StubLLM({"m": [cw_testlib.tool_call("submit_fragment", x)
+                                   for x in (fragment, corrected)]}) as stub:
+        cfg = _config(profiles={"a": stub.profile("m")}, roles={"analysis": "a"})
+        ok, result, problems, _ = cw_run._run_fragment_conversation(d, 1, entry, cfg, None, "analysis")
+        assert ok, problems
+        assert len(stub.requests) == 2
+        retry = cw_testlib.last_user_text(stub.requests[1])
+        assert "beta_size" in retry and "alpha_count" not in retry
+        assert result["files"][0] == a and result["files"][1]["role"] == b["role"]
+    cw_run._checkpoint_batches(d, manifest, {})
+    _, split = _prepare_batches(tmp_path / "other", repo, base, head)
+    cw_run._resume_batches(d, split, {})
+    assert [cw_store.read_json(Path(e["fragment"]))["files"][0] for e in split] == result["files"]
+    Path(split[1]["fragment"]).unlink()
+    cw_run._checkpoint_batches(d, split, {})
+    Path(entry["fragment"]).unlink()
+    cw_run._resume_batches(d, manifest, {})
+    assert list(cw_store.read_meta(d)["carry"]["1"]["keep"]) == ["b.py"]
+    assert cw_store.read_json(Path(entry["seed"]))["files"][0] == a
+
+
+def test_staged_visuals_reuse_finished_work(monkeypatch, tmp_path):
+    with cw_testlib.temp_home() as home, cw_testlib.StubLLM({}) as stub:
+        d, meta = _two_group_dir(home, tmp_path, stub)
+        meta = cw_store.update_meta(d, lambda m: m.update(route="fanout", status="done", title="Change flow"))
+        graph = _overview()
+        del graph["title"]
+        stub.script = _scoped(concepts=[_submit({"concepts": [CONCEPT]})],
+                              overview=[_submit({"overview": graph})],
+                              group_0=[_group(0)], group_1=[_group(1)])
+        config = dict(cw_store.load_config(), initial_visual_groups=1)
+        assert cw_run._run_visuals(d, meta, config, None)
+        assert cw_store.read_json(d / "visuals.json")["overview"]["title"] == "Change flow"
+        assert len(stub.requests) == 3 and not _requests_for(stub, "group-1")
+        assert cw_testlib.tool_names(_requests_for(stub, "group-0")[0]) == ["submit_visuals"]
+        monkeypatch.setattr(cw_run, "_render_page", lambda *_: types.SimpleNamespace(returncode=0))
+        assert cw_run.main(["visuals", "--dir", str(d), "--remaining"]) == 0
+        assert len(stub.requests) == 4 and len(_requests_for(stub, "group-1")) == 1
+        assert (d / "prior" / "visuals.json").read_bytes() == (d / "visuals.json").read_bytes()
+        assert [g["html"] for g in cw_store.read_json(d / "visuals.json")["groups"]] == ["<p>g0</p>", "<p>g1</p>"]
+
+
+@pytest.mark.parametrize("verdict", ["Review carefully", ""])
+def test_prose_last_attempt_keeps_only_valid_groups_and_checks_required_fields(tmp_path, verdict):
+    repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "one\n"}, {"a.py": "two\n"})
+    d, manifest = _prepare_batches(tmp_path, repo, base, head)
+    entry, = manifest
+    fragment = _passing_fragment(cw_store.read_json(Path(entry["seed"])))
+    fragment["files"][0]["hunks"][0]["note"] = "Replace one with two"
+    cw_store.write_json(Path(entry["fragment"]), fragment)
+    bad = {"overview": "Review changes", "verdict": verdict, "groups": [
+        {"title": "Bad"}, {"title": "Good", "paths": ["a.py", "invented"]},
+        {"title": "Duplicate", "paths": ["a.py"]}]}
+    with cw_testlib.StubLLM({"m": [cw_testlib.tool_call("submit_prose", bad)] * 3}) as stub:
+        cfg = _config(profiles={"a": stub.profile("m")}, roles={"prose": "a"})
+        status, lines = cw_run._run_prose(d, {"target": "t"}, cfg, None, 1)
+        assert len(stub.requests) == 3
+        if verdict:
+            assert status == "ok", lines
+            assert cw_store.read_json(d / "analysis.json")["groups"] == [{"title": "Good", "paths": ["a.py"]}]
+        else:
+            assert status == "failed" and "verdict is empty" in lines
+            assert not (d / "analysis.json").exists()

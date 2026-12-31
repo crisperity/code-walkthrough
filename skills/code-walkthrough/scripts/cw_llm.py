@@ -57,12 +57,56 @@ _CLAUDE_FLAGGED_REMEDY = (
 
 _semaphore_lock = threading.Lock()
 _semaphore = threading.BoundedSemaphore(4)
+_max_slots = 4
+_windows = {}
+
+
+class _ProviderWindow:
+    """Reduce pressure after HTTP throttling, then probe one slot at a time."""
+    def __init__(self, maximum):
+        self.maximum = self.limit = maximum
+        self.active = self.successes = 0
+        self.ready = threading.Condition()
+        self.until = 0
+
+    def enter(self, stop):
+        with self.ready:
+            while self.active >= self.limit or time.monotonic() < self.until:
+                if stop and stop():
+                    raise LLMError("superseded", kind="cancelled")
+                self.ready.wait(0.25)
+            self.active += 1
+
+    def leave(self, status, delay):
+        with self.ready:
+            self.active -= 1
+            if status == 429:
+                if time.monotonic() >= self.until:
+                    self.limit = max(1, self.limit // 2)
+                self.until = max(self.until, time.monotonic() + delay)
+                self.successes = 0
+            elif status == 200 and self.limit < self.maximum and time.monotonic() >= self.until:
+                self.successes += 1
+                if self.successes >= 2 * self.limit:
+                    self.limit += 1
+                    self.successes = 0
+            self.ready.notify_all()
+
+
+def _provider_window(profile):
+    key = (profile["base_url"].rstrip("/"), profile["model"], profile.get("api_key_env"))
+    with _semaphore_lock:
+        if key not in _windows:
+            _windows[key] = _ProviderWindow(_max_slots)
+        return _windows[key]
 
 
 def configure(max_concurrency):
     """Replace the module semaphore. Call before any chat()."""
-    global _semaphore
+    global _semaphore, _max_slots
     with _semaphore_lock:
+        _max_slots = max_concurrency
+        _windows.clear()
         _semaphore = threading.BoundedSemaphore(max_concurrency)
 
 
@@ -146,6 +190,8 @@ def _finish(status, raw, profile, body):
         "tool_calls": message_raw.get("tool_calls"),
     }
 
+    if choices[0].get("finish_reason") == "length":
+        message["truncated"] = True
     usage_raw = parsed.get("usage")
     if usage_raw:
         usage = {
@@ -220,12 +266,23 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
         headers[key] = _expand_env(value)
 
     body = {"model": profile["model"], "messages": messages}
+    if profile.get("max_completion_tokens"):
+        body["max_completion_tokens"] = profile["max_completion_tokens"]
     if tools is not None:
         body["tools"] = tools
     payload = json.dumps(body).encode()
 
+    window = _provider_window(profile)
     for attempt in range(ATTEMPTS):
-        sem, started = _acquire(profile)
+        queued = time.monotonic()
+        window.enter(profile.get("_cancelled"))
+        try:
+            sem, started = _acquire(profile)
+        except BaseException:
+            window.leave(None, 0)
+            raise
+        if "_timings" in profile:
+            profile["_timings"][-1].update(queue_ms=round((started-queued)*1000), limit=window.limit)
         status = None
         raw = b""
         resp_headers = {}
@@ -256,6 +313,8 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
             raise LLMError(str(e), kind="connect", remedy=f"nothing listening at {base_url}") from e
         finally:
             _release(profile, sem, started, status)
+            delay = _retry_sleep(resp_headers, min(attempt, len(BACKOFF_S)-1)) if status == 429 else 0
+            window.leave(status, delay)
 
         if status not in _RETRY_STATUSES:
             return _finish(status, raw, profile, body)
@@ -1056,6 +1115,7 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
             on_usage=on_usage, cwd=cwd, confine=confine,
         )
     total_tokens = 0
+    retried_length = False
     for _round in range(max_rounds):
         sent = messages
         if profile.get("server_instructions"):
@@ -1063,8 +1123,6 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
         message, usage = chat(profile, sent, tools, timeout=timeout)
         if on_usage:
             on_usage(usage)
-        messages.append(message)
-
         total_tokens += usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
         if total_tokens > max_tokens:
             raise LLMError(
@@ -1072,6 +1130,16 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
                 remedy="raise max_conversation_tokens in config.json",
             )
 
+        # A partial tool call cannot be executed. Never send the oversized response back.
+        if message.get("truncated"):
+            if retried_length:
+                raise LLMError("model output truncated twice", kind="tokens",
+                               remedy="reduce batch size or raise max_completion_tokens")
+            retried_length = True
+            messages.append({"role": "user", "content": "Output was truncated. Submit a complete, concise "
+                             "tool call with short descriptions and no repetition."})
+            continue
+        messages.append(message)
         tool_calls = message.get("tool_calls")
         if not tool_calls:
             if nudge is None:

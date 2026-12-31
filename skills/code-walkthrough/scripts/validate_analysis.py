@@ -286,7 +286,7 @@ def _empty_note_floor(hunks):
     ]
 
 
-def validate(diff_text, analysis, fragment=False):
+def validate(diff_text, analysis, fragment=False, *, repairs=None):
     """Return a list of plain-sentence problems; empty means it passes.
 
     fragment=True is for a batch agent's own fragment.json, gating one batch ahead of the
@@ -358,6 +358,9 @@ def validate(diff_text, analysis, fragment=False):
                 changed = "\n".join(raw for kind, raw in body["lines"] if kind in ("a", "d"))
                 hunk_ids = _identifiers(changed)
                 if hunk_ids and hunk_ids.isdisjoint(_identifiers(hunk["note"])):
+                    if repairs is not None:
+                        names = list(dict.fromkeys(_identifier_pieces(changed).values()))
+                        repairs.setdefault(path, {})[header] = names[:8]
                     problems.append(
                         f"{path}: hunk {header} note shares no identifier with the "
                         f"hunk's changed lines"

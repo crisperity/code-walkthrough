@@ -89,6 +89,8 @@ DEFAULTS = {
     "batch_max_lines": 400,
     "batch_max_count": 8,
     "visual_workers": 0,  # inherit the global model limit
+    "initial_visual_groups": 0,  # all eligible groups unless explicitly staged
+    "batch_max_tokens": 32000,
     "batch_max_chars": 120000,
     "trust": {"repos": [], "orgs": []},
     "repos": {},

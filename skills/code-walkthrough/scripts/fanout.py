@@ -129,24 +129,30 @@ def stub_diff(text, extra=()):
     return "".join(parts), withheld
 
 
-def batch(chunks, max_lines, max_batches, max_chars=None):
+def batch(chunks, max_lines, max_batches, max_chars=None, max_tokens=None):
     """Greedy contiguous fill. A file never straddles two batches: its notes read better
     written against the whole file's diff."""
-    sizes = [(chunk.count("\n"), len(stub_chunk(chunk) if should_stub(path, chunk) else chunk))
-             for path, chunk in chunks]
-    total = sum(lines for lines, _ in sizes)
+    sizes = []
+    for path, chunk in chunks:
+        shown = stub_chunk(chunk) if should_stub(path, chunk) else chunk
+        # Approximate code tokens plus seed and response space for paths and notes.
+        tokens = (len(shown.encode("utf-8")) + 2) // 3 + 80 * (1 + shown.count("\n@@ "))
+        sizes.append((chunk.count("\n"), len(shown), tokens))
+    total = sum(lines for lines, _, _ in sizes)
     budget = max(max_lines, -(-total // max_batches)) if max_batches > 0 else max_lines
 
     def pack(limit):
-        batches, current, current_lines, current_chars = [], [], 0, 0
-        for item, (lines, size) in zip(chunks, sizes):
+        batches, current, current_lines, current_chars, current_tokens = [], [], 0, 0, 0
+        for item, (lines, size, tokens) in zip(chunks, sizes):
             if current and (current_lines + lines > limit
-                            or (max_chars and current_chars + size > max_chars)):
+                            or (max_chars and current_chars + size > max_chars)
+                            or (max_tokens and current_tokens + tokens > max_tokens)):
                 batches.append(current)
-                current, current_lines, current_chars = [], 0, 0
+                current, current_lines, current_chars, current_tokens = [], 0, 0, 0
             current.append(item)
             current_lines += lines
             current_chars += size
+            current_tokens += tokens
         if current:
             batches.append(current)
         return batches
@@ -194,7 +200,8 @@ def do_split(args):
 
     _, diff_files = parse_hunks(text)
     manifest = []
-    for i, group in enumerate(batch(split_chunks(text), args.max_lines, args.max_batches, args.max_chars), 1):
+    for i, group in enumerate(batch(split_chunks(text), args.max_lines, args.max_batches, args.max_chars,
+                                    getattr(args, "max_tokens", None)), 1):
         batch_path = out_dir / f"batch-{i}.diff"
         seed_path = out_dir / f"fragment-{i}.seed.json"
         body = "".join(chunk for _, chunk in group)
@@ -280,6 +287,7 @@ def main():
     split_parser.add_argument("--diff", required=True)
     split_parser.add_argument("--out", required=True)
     split_parser.add_argument("--max-lines", type=int, default=400)
+    split_parser.add_argument("--max-tokens", type=int, default=0)
     split_parser.add_argument("--max-chars", type=int, default=120000)
     split_parser.add_argument("--max-batches", type=int, default=8)
     split_parser.set_defaults(func=do_split)
