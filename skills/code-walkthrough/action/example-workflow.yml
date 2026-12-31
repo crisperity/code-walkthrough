@@ -23,3 +23,4 @@ jobs:
           server-url: ${{ vars.CW_SERVER_URL }}
           secret: ${{ secrets.CW_CI_SECRET }}
           wait: "true"
+          # link-in: description # put the link at the top of the PR description, not in a comment
