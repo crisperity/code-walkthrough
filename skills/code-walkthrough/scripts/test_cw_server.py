@@ -153,6 +153,24 @@ def test_splice_nav_leaves_placeholder_text_in_walkthrough_body():
     assert out.index(cw_server._NAV_OPEN) > out.index("</pre>")
 
 
+def test_version_footer_and_health(tmp_path):
+    manifest = json.loads((Path(__file__).resolve().parents[3] / ".claude-plugin" / "marketplace.json").read_text())
+    version = manifest["plugins"][0]["version"]
+    assert cw_server._read_version() == version
+    assert cw_server._read_version(tmp_path / "missing.json") is None
+    (tmp_path / "bad.json").write_text("{}")
+    assert cw_server._read_version(tmp_path / "bad.json") is None
+    assert cw_server._footer(None) == ""
+    index = cw_server._splice_nav("<body><!-- CW_NAV --><main></main></body>", index=True)
+    page = cw_server._splice_nav("<body></body>")
+    for out in (index, page):
+        assert out.count('<footer class="cw-ver">') == 1 and out.endswith(f"{version}</footer></body>")
+    with cw_testlib.temp_home():
+        with running_daemon() as daemon:
+            _, body = _request(daemon, "GET", "/health")
+            assert json.loads(body)["version"] == version
+
+
 def test_page_route_mermaid():
     with cw_testlib.temp_home() as home:
         d, meta = _make_walkthrough(home, status="done", page="final")
@@ -1562,7 +1580,7 @@ def test_index_page_sets_cookie_splices_nav_once_and_parses():
                 conn.close()
             assert resp.status == 200 and cookie.startswith(f"cw_k_{daemon.port}=") and "HttpOnly" in cookie
             assert '<link rel="manifest" href="/manifest.webmanifest">' in html
-            assert html.count("window.CWNav=") == 1 and html.count("<style>") == 3
+            assert html.count("window.CWNav=") == 1 and html.count("<style>") == 4
             for placeholder in ("<!-- CW_NAV -->", "CW_FAVICON_HREF"):
                 assert placeholder not in html
             assert 'rel="icon" href="data:image/svg+xml;base64,' in html

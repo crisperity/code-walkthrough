@@ -292,7 +292,7 @@ This has not been run against a real deployment. Run it before relying on the in
 two GitHub accounts that can push or triage on a test repo (call them alice and bob), and a third
 with no access to it (carol).
 
-1. Deploy behind TLS as above. Check `https://<public_url>/health` returns `{"ok": true}`. Check
+1. Deploy behind TLS as above. Check `https://<public_url>/health` returns `{"ok": true, "version": "<plugin version>"}`. Check
    `cw_mcp.py check` passes for the daemon user.
    `check` needs the variables from `<home>/env` loaded in the shell.
 2. Add the repo's owner to `trust.orgs` or the repo to `trust.repos`, put the PAT in `pat_dir`, add
