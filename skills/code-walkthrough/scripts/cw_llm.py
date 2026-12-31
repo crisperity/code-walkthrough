@@ -97,14 +97,14 @@ def _expand_env(value):
 
 
 def _retry_sleep(headers, attempt):
-    retry_after = headers.get("Retry-After")
+    retry_after = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
     if retry_after is not None:
         try:
             seconds = int(retry_after)
         except ValueError:
             seconds = None
         if seconds is not None:
-            return min(seconds, RETRY_AFTER_MAX_S)
+            return max(0, min(seconds, RETRY_AFTER_MAX_S))
     return BACKOFF_S[attempt]
 
 
@@ -265,6 +265,8 @@ def chat(profile, messages, tools=None, *, timeout=300, stream=False, on_chunk=N
             raise LLMError(f"HTTP {status} from {base_url} after {ATTEMPTS} attempts", kind=kind, status=status)
 
         delay = _retry_sleep(resp_headers, attempt)
+        if "_timings" in profile:
+            profile["_timings"][-1]["backoff_ms"] = round(delay * 1000)
         stop = profile.get("_cancelled")
         while stop and delay > 0:
             if stop():

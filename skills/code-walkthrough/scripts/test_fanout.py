@@ -89,6 +89,13 @@ def test_max_batches_caps_the_fanout():
     assert len(batches) <= 4
 
 
+def test_whole_files_can_fit_the_last_round_without_overriding_character_limit():
+    chunks = [(f"{i}.py", "a\n" * n) for i, n in enumerate([6, 5, 5, 4])]
+    assert [len(g) for g in batch(chunks, 1, 2)] == [2, 2]
+    assert [len(g) for g in batch(chunks, 1, 2, max_chars=20)] == [1, 2, 1]
+    assert len(batch(chunks, 10, 0)) == 3
+
+
 def test_merge_orders_by_the_diff_and_carries_prose():
     with tempfile.TemporaryDirectory() as tmp:
         one = Path(tmp) / "f1.json"

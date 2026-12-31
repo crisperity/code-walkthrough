@@ -428,7 +428,7 @@ def _model_job(d, job, profile, messages, *args, **kwargs):
     def account(usage):
         if timings:
             timings[-1].update({k: usage[k] for k in ("prompt_tokens", "completion_tokens",
-                                                     "cache_read", "cache_write") if k in usage})
+                                                     "cache_read", "cache_write", "estimated") if k in usage})
         if used:
             used(usage)
 
@@ -2260,6 +2260,11 @@ def _numstat_total(path):
     return total
 
 
+def _batch_target(config):
+    """Aim for at most two rounds of analysis. Zero disables line-budget scaling."""
+    return min(config["batch_max_count"], 2 * config["max_concurrency"])
+
+
 def _split(d, meta, config):
     batches_dir = d / "batches"
     batches_dir.mkdir(exist_ok=True)
@@ -2271,7 +2276,7 @@ def _split(d, meta, config):
     else:
         route = "fanout"
         args = ["split", "--diff", str(d / "raw.diff"), "--out", str(batches_dir),
-                "--max-batches", str(config.get("batch_max_count", 32)),
+                "--max-batches", str(_batch_target(config)),
                 "--max-lines", str(config["batch_max_lines"]),
                 "--max-chars", str(config["batch_max_chars"])]
     result = subprocess.run([sys.executable, str(SCRIPTS_DIR / "fanout.py"), *args],

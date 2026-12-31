@@ -31,6 +31,14 @@ def _config(**overrides):
     return cfg
 
 
+def test_batch_target_tracks_slots_and_honors_smaller_limits():
+    assert cw_run._batch_target(_config()) == 8
+    assert cw_run._batch_target(_config(max_concurrency=2)) == 4
+    assert cw_run._batch_target(_config(max_concurrency=12)) == 8
+    assert cw_run._batch_target(_config(batch_max_count=3)) == 3
+    assert cw_run._batch_target(_config(batch_max_count=0)) == 0
+
+
 def _prepare_batches(tmp, repo, base, head, max_lines=1):
     """Capture + split a repo's base...head diff into a walkthrough dir's batches/, the way
     prepare_walkthrough would, without needing a model backend."""
@@ -1535,6 +1543,8 @@ def test_fanout_visuals_scope_groups_and_render_concepts_without_picture_calls()
             assert saved["steps"]["visuals"]["progress"] == {"done": 4, "total": 4}
             assert len(saved["jobs"]) == 4
             assert all(job["attempts"] == 1 for job in saved["jobs"])
+            assert all(job["calls"][0]["estimated"] is False for job in saved["jobs"])
+
 
 def test_fanout_keeps_overview_when_only_the_call_edges_need_repair():
     with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp:

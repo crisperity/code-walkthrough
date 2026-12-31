@@ -109,15 +109,16 @@ def test_retry_after_sleep_holds_no_semaphore_slot(monkeypatch):
     cw_llm.configure(1)
     try:
         script = {
-            "a": [cw_testlib.http_error(429, headers={"Retry-After": "2"}), cw_testlib.tool_call("ping", {})],
+            "a": [cw_testlib.http_error(429, headers={"retry-after": "2"}), cw_testlib.tool_call("ping", {})],
             "b": [cw_testlib.delayed(0.2, cw_testlib.tool_call("ping", {}))],
         }
         with cw_testlib.StubLLM(script) as stub:
             results = {}
+            timings = {"a": [], "b": []}
 
             def run(name):
                 start = time.time()
-                cw_llm.chat(stub.profile(name), [{"role": "user", "content": "hi"}], PING_TOOLS)
+                cw_llm.chat(stub.profile(name, _timings=timings[name]), [{"role": "user", "content": "hi"}], PING_TOOLS)
                 results[name] = time.time() - start
 
             ta = threading.Thread(target=run, args=("a",))
@@ -128,6 +129,7 @@ def test_retry_after_sleep_holds_no_semaphore_slot(monkeypatch):
             ta.join(timeout=10)
             tb.join(timeout=10)
 
+            assert timings["a"][0]["backoff_ms"] == 500
             assert results["a"] >= 0.5, results
             assert results["b"] < results["a"], results
     finally:

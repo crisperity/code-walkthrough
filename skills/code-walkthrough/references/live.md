@@ -45,7 +45,7 @@ never overwrites an existing one; paste a profile in instead.
  },
  "roles": {"analysis": "claude", "prose": "claude", "visuals": "claude", "ask": "claude", "escalate": "proxy"},
  "max_concurrency": 4, "timeout_s": 300, "max_conversation_tokens": 200000,
- "small_diff_lines": 1500, "batch_max_lines": 400, "batch_max_count": 32, "visual_workers": 0,
+ "small_diff_lines": 1500, "batch_max_lines": 400, "batch_max_count": 8, "visual_workers": 0,
  "trust": {"repos": ["owner/name"], "orgs": ["owner"]},
  "repos": {"owner/name": "/abs/path/to/existing/clone"}}
 ```
@@ -68,16 +68,18 @@ turns a usage total into `cost_usd`; no price table ships, since one would go st
 access may be offered (`trust.repos` also lets a repo clone without asking), see "Full access" and "Repos without a
 local clone". `repos` maps `owner/name` to an existing absolute directory and wins over the cache.
 
-Large builds schedule the longest batches first. The live splitter targets at most
-`batch_max_count` batches by raising the line budget for very large diffs. Whole files
-and character limits can produce more batches. `max_concurrency` limits provider calls
+Large builds schedule the longest batches first. The live splitter targets two rounds
+of analysis, up to `batch_max_count` batches (default 8). Setting it to zero disables
+automatic line-budget increases. To fit whole files it can raise the calculated line
+budget by up to 25%. Whole files and character limits can still produce extra batches. `max_concurrency` limits provider calls
 across builds. Set `visual_workers` below that limit to reserve capacity during large
 visual passes. Zero uses the global limit. Restart the daemon after changing these limits.
 
 For timing, inspect `meta.json` in the walkthrough directory. Steps include `duration_ms`.
 Each `jobs` record includes the model, elapsed milliseconds, attempt count and individual
 calls with queue time, provider time, HTTP status when applicable, token counts and cache
-usage when reported. The daemon also logs these records as `cw_job` without prompts or
+usage when reported. Check `estimated` before using token counts for billing.
+`backoff_ms` records the planned retry delay for retryable HTTP errors. The daemon also logs these records as `cw_job` without prompts or
 diff content. Check queue time and rate limits before increasing concurrency.
 
 ## Index, switcher, installing as an app

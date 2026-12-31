@@ -132,22 +132,41 @@ def stub_diff(text, extra=()):
 def batch(chunks, max_lines, max_batches, max_chars=None):
     """Greedy contiguous fill. A file never straddles two batches: its notes read better
     written against the whole file's diff."""
-    total = sum(chunk.count("\n") for _, chunk in chunks)
+    sizes = [(chunk.count("\n"), len(stub_chunk(chunk) if should_stub(path, chunk) else chunk))
+             for path, chunk in chunks]
+    total = sum(lines for lines, _ in sizes)
     budget = max(max_lines, -(-total // max_batches)) if max_batches > 0 else max_lines
-    batches, current, current_lines, current_chars = [], [], 0, 0
-    for path, chunk in chunks:
-        lines = chunk.count("\n")
-        size = len(stub_chunk(chunk) if should_stub(path, chunk) else chunk)
-        if current and (current_lines + lines > budget
-                        or (max_chars and current_chars + size > max_chars)):
+
+    def pack(limit):
+        batches, current, current_lines, current_chars = [], [], 0, 0
+        for item, (lines, size) in zip(chunks, sizes):
+            if current and (current_lines + lines > limit
+                            or (max_chars and current_chars + size > max_chars)):
+                batches.append(current)
+                current, current_lines, current_chars = [], 0, 0
+            current.append(item)
+            current_lines += lines
+            current_chars += size
+        if current:
             batches.append(current)
-            current, current_lines, current_chars = [], 0, 0
-        current.append((path, chunk))
-        current_lines += lines
-        current_chars += size
-    if current:
-        batches.append(current)
-    return batches
+        return batches
+
+    groups = pack(budget)
+    if max_batches <= 0 or len(groups) <= max_batches:
+        return groups
+    # Whole-file boundaries can spill a handful of files into another round.
+    # Find the smallest increase that fits, allowing at most 25% extra lines.
+    # Character limits still apply and an oversized file still stands alone.
+    low, high = budget + 1, budget + budget // 4
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = pack(mid)
+        if len(candidate) <= max_batches:
+            groups = candidate
+            high = mid - 1
+        else:
+            low = mid + 1
+    return groups
 
 
 def rename_map(diff_text):
