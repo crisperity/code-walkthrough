@@ -21,7 +21,10 @@ inputs:
     default: "false"
   wait-minutes:
     description: How long to wait before commenting with the current status.
-    default: "20"
+    default: "30"
+  fail-on-timeout:
+    description: Fail the CI step if the wait expires. The server continues building.
+    default: "false"
   comment:
     description: Write the link to the PR, see link-in (uses github.token, needs pull-requests write).
     default: "true"
@@ -50,6 +53,7 @@ runs:
         CW_PR: ${{ inputs.pr }}
         CW_HEAD_SHA: ${{ inputs.head-sha }}
         CW_WAIT: ${{ inputs.wait }}
+        CW_FAIL_ON_TIMEOUT: ${{ inputs.fail-on-timeout }}
         CW_WAIT_MINUTES: ${{ inputs.wait-minutes }}
         CW_COMMENT: ${{ inputs.comment }}
         CW_LINK_IN: ${{ inputs.link-in }}

@@ -1,6 +1,7 @@
 """Request a hosted walkthrough for a PR and link it in one sticky comment or the PR description. Stdlib only; inputs come from env."""
 
 import json
+import math
 import os
 import re
 import sys
@@ -211,12 +212,17 @@ def run(cfg):
             publish(cfg, url, status)
         status = wait_for(cfg, data["key"], data["id"])
     if status == "timeout":
-        note("warning", "Wait expired before the walkthrough was ready. Check the linked page for progress.")
+        message = (f"Walkthrough wait expired after {cfg['wait_minutes']:g} minutes. "
+                   "Completion unconfirmed. Check the linked page for progress.")
+        note("error" if cfg.get("fail_on_timeout") else "warning", message)
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                summary.write(f"**{message}**\n")
     elif status in ("failed", "interrupted"):
         note("warning", f"Walkthrough build {status}. Check the linked page for details.")
     write_outputs(url=url, status=status, head_sha=cfg["sha"])
     publish(cfg, url, status if cfg["wait"] else None)
-    return 0
+    return 1 if status == "timeout" and cfg.get("fail_on_timeout") else 0
 
 
 def config(env):
@@ -224,6 +230,12 @@ def config(env):
     url = urllib.parse.urlsplit(server)
     if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1")):
         sys.exit("::error::server-url must be https://")
+    try:
+        minutes = float(env.get("CW_WAIT_MINUTES") or 30)
+    except ValueError:
+        sys.exit("::error::wait-minutes must be a positive number")
+    if not math.isfinite(minutes * 60) or minutes <= 0:
+        sys.exit("::error::wait-minutes must be a positive number")
     link_in = env.get("CW_LINK_IN") or "comment"
     if link_in not in ("comment", "description"):
         sys.exit("::error::link-in must be comment or description")
@@ -234,7 +246,8 @@ def config(env):
         "pr": int(env["CW_PR"]),
         "sha": env["CW_HEAD_SHA"],
         "wait": env.get("CW_WAIT") == "true",
-        "wait_minutes": float(env.get("CW_WAIT_MINUTES") or 20),
+        "wait_minutes": minutes,
+        "fail_on_timeout": env.get("CW_FAIL_ON_TIMEOUT") == "true",
         "comment": env.get("CW_COMMENT", "true") == "true",
         "link_in": link_in,
         "gh_token": env.get("GITHUB_TOKEN", ""),

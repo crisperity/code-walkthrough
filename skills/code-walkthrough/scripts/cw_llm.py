@@ -229,7 +229,8 @@ def _acquire(profile):
         sem.acquire()
     now = time.monotonic()
     if "_timings" in profile:
-        profile["_timings"].append({"queue_ms": round((now-start)*1000)})
+        profile["_timings"].append({"queue_ms": round((now-start)*1000),
+                                    "started_ms": time.time_ns() // 1_000_000})
     return sem, now
 
 
@@ -437,6 +438,8 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
         f"--model={profile['model']}", "--output-format", "json",
         f"--system-prompt-file={system_file}",
     ]
+    if profile.get("effort"):
+        argv.append(f"--effort={profile['effort']}")
     if schema:
         argv.append(f"--json-schema={json.dumps(schema)}")
     if confine:
@@ -509,6 +512,11 @@ def claude_call(profile, system, prompt, *, cwd, tools, schema=None, timeout=300
         raise error from e
 
     usage = claude_usage(parsed)
+    if "_timings" in profile:
+        row = profile["_timings"][-1]
+        for field in ("num_turns", "duration_api_ms"):
+            if isinstance(parsed.get(field), int):
+                row[field] = parsed[field]
 
     if parsed.get("is_error") or proc.returncode != 0:
         kind, remedy = _classify_claude_error(parsed, err, profile)
@@ -1121,6 +1129,10 @@ def run_tools(profile, messages, tools, handlers, *, max_rounds=10, max_tokens=2
         if profile.get("server_instructions"):
             sent = [{**messages[0], "content": _with_instructions(profile, messages[0]["content"])}, *messages[1:]]
         message, usage = chat(profile, sent, tools, timeout=timeout)
+        if profile.get("_timings"):
+            row = profile["_timings"][-1]
+            row["tool_calls"] = len(message.get("tool_calls") or [])
+            row["truncated"] = bool(message.get("truncated"))
         if on_usage:
             on_usage(usage)
         total_tokens += usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)

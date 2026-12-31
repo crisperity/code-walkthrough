@@ -422,6 +422,8 @@ def role_profile(config, role, agent=None):
             remedy=f"fix profiles.{name} in {config_path()}",
         )
     if kind == "claude-code":
+        if profile.get("effort") not in (None, "low", "medium", "high"):
+            raise CWError(f"invalid Claude effort for profile {name!r}: use low, medium or high")
         model = profile["model"]
         if agent:
             model, profile = agent["model"], {**profile, "config_dir": agent["config_dir"]}

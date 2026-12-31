@@ -359,10 +359,13 @@ def test_claude_call_usage_mapping_and_cost_none():
     with cw_testlib.temp_home() as tmp:
         usage = {"input_tokens": 10, "output_tokens": 5,
                   "cache_creation_input_tokens": 2, "cache_read_input_tokens": 3}
-        script = {"sonnet": [cw_testlib.claude_result(result="ok", usage=usage)]}
-        with cw_testlib.fake_claude(tmp, script):
-            profile = {"model": "sonnet"}
+        script = {"sonnet": [cw_testlib.claude_result(result="ok", usage=usage, num_turns=4, duration_api_ms=23)]}
+        with cw_testlib.fake_claude(tmp, script) as fc:
+            profile = {"model": "sonnet", "effort": "medium", "_timings": []}
             _out, got = cw_llm.claude_call(profile, "sys", "go", cwd=Path(tmp), tools="")
+            assert "--effort=medium" in fc.log()[-1]["argv"]
+            row, = profile["_timings"]
+            assert row["num_turns"] == 4 and row["duration_api_ms"] == 23
             assert got == {"prompt_tokens": 15, "completion_tokens": 5, "cache_read": 3, "cache_write": 2,
                            "cost_usd": 0.01, "estimated": False}
             assert cw_llm.cost_usd(profile, got) == 0.01  # no price configured: what claude reported

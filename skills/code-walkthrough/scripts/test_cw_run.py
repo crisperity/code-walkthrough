@@ -295,7 +295,7 @@ def test_routed_retry_passes_withheld_paths_and_keeps_the_fragment_when_flagged(
         assert "batch 1 (b.py)" in json.loads((d / "meta.json").read_text())["steps"]["routed"]["remedy"]
 
 
-def test_llm_error_counts_as_one_failed_conversation_and_moves_on():
+def test_llm_error_counts_as_one_failed_conversation_and_moves_on(capsys):
     with tempfile.TemporaryDirectory() as tmp:
         repo, base, head = cw_testlib.make_repo(tmp, {"foo.py": "a\nb\nc\n"}, {"foo.py": "a\nX\nc\n"})
         d, manifest = _prepare_batches(tmp, repo, base, head)
@@ -310,6 +310,13 @@ def test_llm_error_counts_as_one_failed_conversation_and_moves_on():
             config = _config(profiles={"a": stub.profile("bad"), "e": stub.profile("good")},
                               roles={"analysis": "a", "escalate": "e"})
             ok = cw_run._run_batch(d, 1, entry, config, None)
+        logs = capsys.readouterr().err
+        calls = [json.loads(line.split(" ", 1)[1]) for line in logs.splitlines() if line.startswith("cw_call ")]
+        assert [c["http"] for c in calls] == [500, 500, 500, 200]
+        assert [c["attempt"] for c in calls] == [1, 2, 3, 1]
+        assert calls[-1]["outcome"] == "ok" and calls[-1]["tool_calls"] == 1
+        assert calls[0]["job_id"] != calls[-1]["job_id"]
+        assert "does the X thing" not in logs and "foo.py" not in logs
         assert ok is True
         assert stub.count("bad") == 3
         assert stub.count("good") == 1
@@ -804,6 +811,7 @@ def test_visuals_pass_runs_after_symdelta_joined_and_a_failed_pass_leaves_the_ru
             monkeypatch.setattr(cw_run, "_run_visuals", failing_visuals)
             monkeypatch.setattr(cw_run, "_final_build", lambda *a, **k: True)
             assert cw_run.run(d) == "done"
+            assert cw_store.read_meta(d)["elapsed_ms"] >= 0
         assert order == ["symdelta", "visuals"]
 
 
@@ -1619,7 +1627,7 @@ def test_staged_visuals_reuse_finished_work(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("verdict", ["Review carefully", ""])
-def test_prose_last_attempt_keeps_only_valid_groups_and_checks_required_fields(tmp_path, verdict):
+def test_prose_last_attempt_keeps_only_valid_groups_and_checks_required_fields(tmp_path, verdict, capsys):
     repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "one\n"}, {"a.py": "two\n"})
     d, manifest = _prepare_batches(tmp_path, repo, base, head)
     entry, = manifest
@@ -1632,6 +1640,10 @@ def test_prose_last_attempt_keeps_only_valid_groups_and_checks_required_fields(t
     with cw_testlib.StubLLM({"m": [cw_testlib.tool_call("submit_prose", bad)] * 3}) as stub:
         cfg = _config(profiles={"a": stub.profile("m")}, roles={"prose": "a"})
         status, lines = cw_run._run_prose(d, {"target": "t"}, cfg, None, 1)
+        events = [json.loads(line.split(" ", 1)[1]) for line in capsys.readouterr().err.splitlines()
+                  if line.startswith("cw_validation ")]
+        assert [e["submission"] for e in events if e["retry"]] == [1, 2]
+        assert "invented" not in json.dumps(events)
         assert len(stub.requests) == 3
         if verdict:
             assert status == "ok", lines
@@ -1639,3 +1651,84 @@ def test_prose_last_attempt_keeps_only_valid_groups_and_checks_required_fields(t
         else:
             assert status == "failed" and "verdict is empty" in lines
             assert not (d / "analysis.json").exists()
+
+
+def test_independent_routed_repairs_overlap_and_merge_in_order(tmp_path, monkeypatch):
+    repo, base, head = cw_testlib.make_repo(tmp_path, {"a.py": "a", "b.py": "b"},
+                                            {"a.py": "aa", "b.py": "bb"})
+    d, manifest = _prepare_batches(tmp_path, repo, base, head)
+    barrier = threading.Barrier(2)
+
+    def fix(d, n, entry, *args, **kwargs):
+        barrier.wait(timeout=5)
+        fragment = _passing_fragment(json.loads(Path(entry["seed"]).read_text()))
+        fragment["files"][0]["hunks"][0]["note"] = "Double the original letter"
+        cw_store.write_json(d / "batches" / f"fragment-{n}.json", fragment)
+        return True, fragment, [], None
+
+    monkeypatch.setattr(cw_run, "_run_fragment_conversation", fix)
+    cw_store.write_json(d / "prose.json", {"target": "t", "overview": "o", "verdict": "v"})
+    ok, problems = cw_run._route_and_finalize(d, {}, _config(max_concurrency=2), None, 2, manifest,
+                                             ["b.py: role is empty", "a.py: role is empty"])
+    assert ok, problems
+    assert [f["path"] for f in cw_store.read_json(d / "analysis.json")["files"]] == ["a.py", "b.py"]
+
+
+def test_effort_change_invalidates_only_affected_generation_keys(tmp_path):
+    profile = {"kind": "claude-code", "model": "sonnet"}
+    config = _config(profiles={"p": profile, "a": dict(profile)}, roles={"analysis": "a", "prose": "p"})
+    before = cw_run._step_keys(tmp_path, {}, config)
+    config["profiles"]["a"]["effort"] = "medium"
+    after = cw_run._step_keys(tmp_path, {}, config)
+    assert [k for k in before if before[k] != after[k]] == ["notes"]
+
+
+@pytest.mark.parametrize("reply", ["arrow", "invented"])
+def test_visual_patch_is_scoped_and_invalid_choice_falls_back(reply):
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp, cw_testlib.StubLLM({}) as stub:
+        d, meta = _visuals_dir(home, tmp, stub)
+        meta["route"] = "fanout"
+        broken = ('<svg width="100" height="50"><title>Keep this title</title>'
+                  '<defs><marker id="arrow"/></defs><line marker-end="url(#arow)"/></svg>')
+        graph = _overview()
+        graph["edges"][0]["to"] = "missing"
+        full = _scoped(overview=[_submit({"overview": graph})],
+                       group_0=[_submit({"groups": [{"index": 0, "html": broken}]}), G0])
+
+        def script(body, n):
+            if body["tools"][0]["function"]["name"] == "repair_visual":
+                assert len(body["tools"]) == 1
+                prompt = cw_testlib.last_user_text(body)
+                assert "Keep this title" not in prompt and "foo.py" not in prompt
+                return cw_testlib.tool_call("repair_visual", {"id0": reply if "arow" in prompt else "b"})
+            return full(body, n)
+
+        stub.script = script
+        assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+        result = cw_store.read_json(d / "visuals.json")
+        assert result["overview"]["edges"][0]["to"] == "b"
+        assert result["overview"]["nodes"][0]["label"] == "Caller"
+        html = result["groups"][0]["html"]
+        if reply == "arrow":
+            assert 'marker-end="url(#cwv1-arrow)"' in html and "Keep this title" in html
+            assert len(stub.requests) == 5
+        else:
+            assert html == "<p>g</p>" and len(stub.requests) == 6
+
+
+def test_visual_local_repair_revalidates_and_never_relaxes_sanitizer():
+    with cw_testlib.temp_home() as home, tempfile.TemporaryDirectory() as tmp, cw_testlib.StubLLM({}) as stub:
+        d, meta = _two_group_dir(home, tmp, stub)
+        meta["route"] = "fanout"
+        raw = ('<div style="grid-gap: 4px"><svg width="100" width="100" height="50">'
+               '<title>Flow &amp; state</title></svg></div>')
+        def picture(i, html):
+            return _submit({"groups": [{"index": i, "html": html}]})
+        stub.script = _scoped(overview=[_submit({"overview": _overview()})], group_0=[picture(0, raw)],
+                              group_1=[picture(1, raw.replace("<svg ", '<svg onload="bad" ')), _group(1)])
+        assert cw_run._run_visuals(d, meta, cw_store.load_config(), None)
+        first, second = cw_store.read_json(d / "visuals.json")["groups"]
+        assert 'viewBox="0 0 100 50"' in first["html"] and 'aria-label="Flow &amp; state"' in first["html"]
+        assert 'style="gap: 4px"' in first["html"] and first["html"].count('width="100"') == 1
+        assert second["html"] == "<p>g1</p>"
+        assert len(_requests_for(stub, "group-0")) == 1 and len(_requests_for(stub, "group-1")) == 2

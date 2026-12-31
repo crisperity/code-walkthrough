@@ -916,6 +916,8 @@ def test_ci_status_route(monkeypatch, owner_secret, ok):
         quiesce(daemon)
         assert jbody(call(daemon, "GET", path, headers=ok)) == {
             "url": f"{PUBLIC}{PAGE}", "status": "done", "head_sha": H2, "queued": False}
+        cw_store.update_meta(cw_store.walkthrough_dir(KEY, WID), lambda m: m.update(elapsed_ms=1234))
+        assert jbody(call(daemon, "GET", path, headers=ok))["elapsed_ms"] == 1234
 
 
 def test_ci_path_only_reads_github_with_the_bot_pat(monkeypatch, tmp_path):

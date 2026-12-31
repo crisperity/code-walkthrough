@@ -85,6 +85,12 @@ pause the affected endpoint/model/key environment variable combination, halve it
 and restore one slot after two healthy rounds. Other models can still use the global limit.
 Calls record the current HTTP limit in `jobs[].calls[].limit`.
 
+For a `claude-code` profile, optionally set `"effort": "medium"` (also `low` or
+`high`) to pin the CLI effort on supported models. Omit it to keep the CLI default.
+Changing effort invalidates reuse for the affected generation steps. Compare the
+same changes with a fresh build for each setting. Check output quality, total tokens,
+rate limits and elapsed time before switching the daemon.
+
 On HTTP endpoints that support it, set `"max_completion_tokens": 8192` inside the
 model profile to cap each response. This is opt-in because endpoint support and
 reasoning token requirements vary. The tool loop counts truncated usage, discards
@@ -100,8 +106,18 @@ For timing, inspect `meta.json` in the walkthrough directory. Steps include `dur
 Each `jobs` record includes the model, elapsed milliseconds, attempt count and individual
 calls with queue time, provider time, HTTP status when applicable, token counts and cache
 usage when reported. Check `estimated` before using token counts for billing.
-`backoff_ms` records the planned retry delay for retryable HTTP errors. The daemon also logs these records as `cw_job` without prompts or
-diff content. Check queue time and rate limits before increasing concurrency.
+`backoff_ms` records the planned retry delay for retryable HTTP errors.
+
+The daemon logs `cw_build` and `cw_step` for lifecycle events, `cw_lock` for
+symbol analysis lock waits and `cw_validation` for rejection categories and retry
+decisions. These events omit prompts, validator text and diff content. Join
+`cw_job` summaries to individual `cw_call` records by walkthrough ID and `job_id`.
+Calls are logged when the job ends. Use `started_ms` for the provider start time.
+A Claude CLI invocation may include multiple HTTP requests. The CLI reports
+`num_turns` and `duration_api_ms` when available. A null `effort` means no explicit
+override. For HTTP profiles check `tool_calls`, `truncated` and status codes.
+Compare the build's `elapsed_ms` with the longest jobs. Summing overlapping
+durations overstates the time the user waited.
 
 ## Index, switcher, installing as an app
 
@@ -177,6 +193,15 @@ Step `glossary` runs in parallel with `visuals`, picks up to 12 terms of the pag
 failure-isolated the same way.
 `python3 scripts/cw_run.py visuals --dir <dir> --force` re-runs it, then `pipeline.py render`
 rebuilds the page. What a picture may contain: `references/graphs.md`.
+
+If validation fails, the worker can remove identical duplicate attributes, convert
+legacy grid gap properties, derive an SVG viewBox from numeric dimensions or reuse
+a single SVG title as its accessible label. For undefined marker IDs and unknown
+graph endpoints, a separate request can select existing IDs using just the broken
+references and candidates. This replaces the second full attempt and has a 45-second
+provider timeout or the configured timeout, whichever is shorter. The whole visual
+must pass the same validator. A failed patch leaves one full retry. Look for
+`cw_repair` events with `method` set to `local` or `patch` and the `accepted` flag.
 
 When the code index returns no language, the same step also asks the model for the call edges of
 the diff and writes them to `symdelta.model.json`; see `references/graphs.md`.

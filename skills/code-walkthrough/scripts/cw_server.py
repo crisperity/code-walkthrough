@@ -345,7 +345,8 @@ def _ci_args(repo, pr):
 def _ci_payload(daemon, key, wid, d, meta=None):
     meta = meta if meta is not None else cw_store.read_meta(d) or {}
     return {"url": daemon.url(f"/walkthrough/{key}/{wid}/"), "status": meta.get("status"),
-            "head_sha": meta.get("head"), "queued": str(d) in daemon._ci_next}
+            "head_sha": meta.get("head"), "queued": str(d) in daemon._ci_next,
+            **({"elapsed_ms": meta["elapsed_ms"]} if meta.get("elapsed_ms") is not None else {})}
 
 
 def _ci_stale(daemon, d, ci, head):

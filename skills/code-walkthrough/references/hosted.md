@@ -167,8 +167,11 @@ times. A 409 (the PR head moved) or 429 only warns, and the step succeeds. Auth 
 fail the step. The example uses `wait: "false"` so CI publishes the link as soon as the
 server accepts the build. A successful submission says nothing about completion.
 With `wait: "true"` it polls `GET /api/ci/build/<owner>/<name>` until the build is
-done, failed, superseded or the wait ends (`wait-minutes`, default 20), then writes the comment.
-A timeout or failed build emits a warning. A timeout leaves the server running.
+done, failed, superseded or the wait ends (`wait-minutes`, default 30), then publishes the final status.
+A timeout adds a warning and a job summary. Set `fail-on-timeout: "true"` to fail
+the step after publishing the link and outputs. In either mode the server continues
+building. A failed build emits a warning. Once recorded, the status endpoint includes
+`elapsed_ms` for the background build, excluding initial queueing and preparation.
 When a verified newer head arrives, queued model calls stop and active Claude processes
 are cancelled. In-flight HTTP requests can finish. The server rechecks the PR head and
 trust before starting the follow-up, including after a restart. Matching validated batches
