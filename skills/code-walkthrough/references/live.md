@@ -119,6 +119,26 @@ override. For HTTP profiles check `tool_calls`, `truncated` and status codes.
 Compare the build's `elapsed_ms` with the longest jobs. Summing overlapping
 durations overstates the time the user waited.
 
+Each walkthrough keeps its last 100 background runs in `build-history/`, one
+owner-readable JSON file per `build_id`. A record includes status, timings, usage
+for that run, and events for settings, model calls, steps and validation. Successful
+runs also report counts of files, hunks, notes, groups and visuals when available.
+These counts measure coverage, not accuracy. Missing pricing yields a null cost.
+The history omits prompts, source text and provider responses. It is saved when
+the worker exits normally or handles a failure. A hard process kill can leave only logs.
+
+For a comparison, run this from the walkthrough directory.
+
+```sh
+jq -c '{build_id,version,status,pr_mode,fresh,retry,refresh,
+        plan:([.events[] | select(.event=="plan")][0].mode),
+        total_ms,elapsed_ms,usage,coverage}' build-history/*.json
+```
+
+`fresh` means the caller explicitly disabled reuse. A first build can also be
+full with `fresh=false`. Separate same-head PR refreshes, retries and incremental
+builds from full builds. Provider cache reads can occur even on fresh builds.
+
 ## Index, switcher, installing as an app
 
 `/walkthrough` is the index: every walkthrough the daemon knows, newest first, stacked PRs grouped.

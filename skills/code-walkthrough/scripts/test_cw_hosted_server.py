@@ -612,6 +612,9 @@ def test_ci_build_accepts_and_starts_one_run(monkeypatch):
         assert jbody(r) == {"url": f"{PUBLIC}{PAGE}", "key": KEY, "id": WID, "status": "building",
                             "head_sha": H1, "queued": False}
         assert runner.started.wait(5) and pr["repos"] == [("o/r", True)]
+        timing = cw_store.read_meta(cw_store.walkthrough_dir(KEY, WID))["pending_timing"]
+        assert timing["ci"] and timing["received_ms"] > 0
+        assert min(timing[k] for k in ("resolve_ms", "start_lock_ms", "prepare_ms")) >= 0
         runner.gate.set()
         quiesce(daemon)
         assert runner.runs == [H1]

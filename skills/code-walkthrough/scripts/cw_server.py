@@ -287,7 +287,7 @@ def _first_unreported_remedy(meta):
     return None
 
 
-def _tool_walkthrough_start(daemon, args, ci=None):
+def _tool_walkthrough_start(daemon, args, ci=None, received_ms=None):
     """`ci` is (gh_repo, pr, time the PR head was read): such a start never rebuilds over a running
     or newer build of another head, it notes one follow-up instead (see Daemon.start_run). A request that
     looks stale is never dropped: it is verified against the real PR head (see Daemon._ci_follow_up)."""
@@ -311,7 +311,9 @@ def _tool_walkthrough_start(daemon, args, ci=None):
         verify = bool(ci) and _ci_stale(daemon, d, ci, args["head"])
         return verify
 
+    lock_start = time.monotonic()
     with START_LOCK:
+        prepare_start = time.monotonic()
         d, meta, reused = _runner().prepare_walkthrough(args, is_running=busy, edit_guard=edit_guard)
         key, wid = meta["key"], meta["id"]
         if ci:
@@ -319,13 +321,20 @@ def _tool_walkthrough_start(daemon, args, ci=None):
         if ci and daemon.is_running(d) and meta.get("head") != args["head"]:
             if not _ci_stale(daemon, d, ci, args["head"]):
                 # Persist only the verified request. Recovery rechecks trust and the live PR head.
-                cw_store.write_json(d / "ci-next.json", {"repo": ci[0], "pr": ci[1], "head": args["head"]})
+                cw_store.write_json(d / "ci-next.json", {"repo": ci[0], "pr": ci[1], "head": args["head"],
+                                                          "received_ms": received_ms})
             daemon._ci_next[str(d)] = ci[:2]
         elif meta.get("status") == "building" and not daemon.is_running(d):
             # Atomically claim the follow-up. It remains recoverable until the
             # replacement finishes, without cancelling the replacement itself.
             if (d / "ci-next.json").exists():
                 (d / "ci-next.json").replace(d / "ci-active.json")
+            timing = {"version": _VERSION, "ci": bool(ci), "received_ms": received_ms,
+                      "start_lock_ms": round((prepare_start - lock_start) * 1000),
+                      "prepare_ms": round((time.monotonic() - prepare_start) * 1000)}
+            if ci:
+                timing["resolve_ms"] = round((lock_start - ci[2]) * 1000)
+            meta = cw_store.update_meta(d, lambda m: m.update(pending_timing=timing))
             daemon.start_run(key, wid, d)
         queued = verify or str(d) in daemon._ci_next
     if verify:
@@ -346,7 +355,7 @@ def _ci_payload(daemon, key, wid, d, meta=None):
     meta = meta if meta is not None else cw_store.read_meta(d) or {}
     return {"url": daemon.url(f"/walkthrough/{key}/{wid}/"), "status": meta.get("status"),
             "head_sha": meta.get("head"), "queued": str(d) in daemon._ci_next,
-            **({"elapsed_ms": meta["elapsed_ms"]} if meta.get("elapsed_ms") is not None else {})}
+            **{k: meta[k] for k in ("elapsed_ms", "total_ms", "build_id") if meta.get(k) is not None}}
 
 
 def _ci_stale(daemon, d, ci, head):
@@ -2433,6 +2442,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _route_ci_build(self):
         """CI asks for a build: Bearer secret, not session or CSRF. Checks in order: body, secret,
         allowlist, rate limit, then the PR head."""
+        received_ms = time.time_ns() // 1_000_000
         daemon = self.server.cw_daemon
         if not self._check_host() or not self._check_origin():
             return
@@ -2456,7 +2466,7 @@ class _Handler(BaseHTTPRequestHandler):
             args = _ci_args(repo, pr)
             if args["head"] != sha:
                 return self._ci_error(409, "the PR head moved", "re-run CI at the current head", head_sha=args["head"])
-            res = _tool_walkthrough_start(daemon, args, ci=(repo, pr, checked))
+            res = _tool_walkthrough_start(daemon, args, ci=(repo, pr, checked), received_ms=received_ms)
         except cw_store.CWError as e:
             return self._ci_error(502, str(e), e.remedy)
         body = {**_ci_payload(daemon, res["key"], res["id"], Path(res["dir"])), "key": res["key"], "id": res["id"],
@@ -2770,7 +2780,9 @@ class Daemon:
                                 if marker and cw_store.read_json(path) == marker:
                                     path.unlink(missing_ok=True)
                         return
-                _tool_walkthrough_start(self, args, ci=(gh_repo, pr, checked))
+                received = next((m.get("received_ms") for m in markers.values()
+                                 if m and m.get("head") == args["head"]), None)
+                _tool_walkthrough_start(self, args, ci=(gh_repo, pr, checked), received_ms=received)
                 return
             except Exception as e:
                 err = e

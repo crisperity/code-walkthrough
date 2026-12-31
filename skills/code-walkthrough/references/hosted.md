@@ -172,6 +172,14 @@ A timeout adds a warning and a job summary. Set `fail-on-timeout: "true"` to fai
 the step after publishing the link and outputs. In either mode the server continues
 building. A failed build emits a warning. Once recorded, the status endpoint includes
 `elapsed_ms` for the background build, excluding initial queueing and preparation.
+Use `build_id` to match the active build to its [local history](live.md).
+For builds started by CI, `total_ms` measures server receipt through completion,
+including preparation and any recorded queue wait. It excludes GitHub runner
+startup and polling. A request joining an existing build shares its ID and timing.
+History includes `resolve_ms` for the PR lookup, `start_lock_ms` for the start
+lock and `prepare_ms` for preparation, which already includes `repo_ms`.
+The worker records the head checkout separately inside `elapsed_ms`.
+
 When a verified newer head arrives, queued model calls stop and active Claude processes
 are cancelled. In-flight HTTP requests can finish. The server rechecks the PR head and
 trust before starting the follow-up, including after a restart. Matching validated batches

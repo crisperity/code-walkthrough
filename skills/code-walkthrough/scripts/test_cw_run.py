@@ -863,6 +863,8 @@ def test_llm_error_reaches_run_failure(route, small_diff_lines, generic):
         assert saved["status"] == "failed"
         assert "403" in saved["error"]
         assert saved["error"] != generic
+        trace, = (d / "build-history").glob("*.json")
+        assert cw_store.read_json(trace)["status"] == "failed"
         assert saved["remedy"] == cw_llm._CLAUDE_AUTH_REMEDY
 
 
@@ -1531,9 +1533,19 @@ def test_glossary_step_runs_in_parallel_with_visuals_and_a_failure_leaves_the_ru
             monkeypatch.setattr(cw_run, "_final_build", lambda *a, **k: True)
             assert cw_run.run(d) == "done"
             assert sorted(reached) == ["glossary", "visuals"]
+            first = cw_store.read_meta(d)["build_id"]
             reached.clear()
-            cw_store.update_meta(d, lambda m: m.update(refresh=True))
+            received = time.time_ns() // 1_000_000 - 1000
+            cw_store.update_meta(d, lambda m: m.update(refresh=True, pending_timing={"received_ms": received}))
             assert cw_run.run(d) == "done"
+            traces = [cw_store.read_json(p) for p in sorted((d / "build-history").glob("*.json"))]
+            assert len(traces) == 2 and traces[0]["build_id"] == first != traces[1]["build_id"]
+            assert traces[1]["refresh"] and traces[1]["total_ms"] >= traces[1]["elapsed_ms"] + 1000
+            assert traces[1]["usage"]["output"] == 0
+            assert traces[0]["coverage"]["files"] == 1
+            assert all(e["build_id"] == first for e in traces[0]["events"])
+            assert {"settings", "checkout", "call", "plan"} <= {e["event"] for e in traces[0]["events"]}
+            assert "foo.py" not in json.dumps(traces)
         assert sorted(reached) == ["glossary", "visuals"]
         assert "glossary" in cw_run.STEPS
 

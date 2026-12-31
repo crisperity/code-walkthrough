@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -133,9 +134,19 @@ def _set_step(d, name, status, error=None, remedy=None, **extra):
     return cw_store.update_meta(d, lambda m: _apply_step(m, name, status, error, remedy, **extra))
 
 
+# Worker threads share one trace per active walkthrough. Outside a build, log only.
+_TRACES = {}
+_TRACE_LOCK = threading.Lock()
+
+
 def _metric(event, d, **fields):
     # Allowlisted fields only. Never log prompts, provider messages or file paths.
     payload = {"id": d.name, "at_ms": time.time_ns() // 1_000_000, **fields}
+    with _TRACE_LOCK:
+        trace = _TRACES.get(str(d))
+        if trace is not None:
+            payload["build_id"] = trace["build_id"]
+            trace["events"].append({"event": event, **payload})
     with contextlib.suppress(OSError):
         sys.stderr.write(f"cw_{event} {json.dumps(payload)}\n")
         sys.stderr.flush()
@@ -496,7 +507,12 @@ def _make_on_usage(d, role, on_event, config):
             u["cache_write"] = u.get("cache_write", 0) + write
             profile = _role_profile(d, config, role)
             cost = cw_llm.cost_usd(profile, usage) if profile else None
-            if cost is not None:
+            if cost is None:
+                with _TRACE_LOCK:
+                    trace = _TRACES.get(str(d))
+                    if trace is not None:
+                        trace["unpriced_calls"] = trace.get("unpriced_calls", 0) + 1
+            else:
                 u["cost_usd"] = (u.get("cost_usd") or 0.0) + cost
             life = _lifetime(m)
             life["input"] += usage.get("prompt_tokens", 0) - read - write
@@ -2540,7 +2556,9 @@ def prepare_walkthrough(params, is_running=None, edit_guard=None):
     is_running = is_running or (lambda d: False)
     edit_guard = edit_guard or (lambda d: contextlib.nullcontext())
     config = cw_store.load_config()
+    resolve_start = time.monotonic()
     repo = cw_repo.resolve(params, config)
+    repo_ms = round((time.monotonic() - resolve_start) * 1000)
     base_ref = params.get("base")
     head_ref = params.get("head")
     target = params.get("target")
@@ -2605,9 +2623,11 @@ def prepare_walkthrough(params, is_running=None, edit_guard=None):
     diff_hash = hashlib.sha256(Path(diff_file).read_bytes()).hexdigest() if diff_file else None
     sig = hashlib.sha256(json.dumps([base_sha, head_sha, explain, paths, diff_hash, pr]).encode()).hexdigest()
 
+    timing = {"repo_ms": repo_ms, "fresh": fresh, "build_id": uuid.uuid4().hex,
+              "elapsed_ms": None, "total_ms": None}
     if not fresh and old_meta and old_meta.get("sig") == sig and old_meta.get("status") == "done":
         if pr is not None:
-            meta = cw_store.update_meta(d, lambda m: m.update({"refresh": True, "status": "building", "elapsed_ms": None}))
+            meta = cw_store.update_meta(d, lambda m: m.update({"refresh": True, "retry": False, "status": "building", **timing}))
             return d, meta, True
         return d, old_meta, True
 
@@ -2624,7 +2644,7 @@ def prepare_walkthrough(params, is_running=None, edit_guard=None):
             meta = _full_clean(d, old_meta, toplevel)
 
         now = cw_store.now_iso()
-        meta.pop("elapsed_ms", None)
+        meta.update(timing, retry=bool(retry), refresh=False)
         meta.setdefault("rev", 0)
         meta.setdefault("route", None)
         meta.setdefault("batches", 0)
@@ -2793,9 +2813,46 @@ def _apply_ticket_hint(d, meta, renderer):
         renderer.request()
 
 
+def _coverage(d):
+    analysis = cw_store.read_json(d / "analysis.json")
+    if not analysis:
+        return None
+    pictures = cw_store.read_json(d / "visuals.json") or {}
+    files = analysis.get("files") or []
+    hunks = [h for f in files for h in (f.get("hunks") or [])]
+    return {"files": len(files), "hunks": len(hunks), "notes": sum(bool(h.get("note")) for h in hunks),
+            "groups": len(analysis.get("groups") or []), "pictures": len(pictures.get("groups") or []),
+            "overview": bool(pictures.get("overview")), "concepts": len(pictures.get("concepts") or [])}
+
+
+def _save_trace(d, trace):
+    history = d / "build-history"
+    history.mkdir(exist_ok=True, mode=0o700)
+    path = history / f"{trace['started_ms']}-{trace['build_id']}.json"
+    cw_store.write_json(path, trace, mode=0o600)
+    records = sorted(p for p in history.iterdir() if re.fullmatch(r"[0-9]+-[0-9a-f]{32}\.json", p.name))
+    for old in records[:-100]:
+        old.unlink(missing_ok=True)
+
+
 def run(d, on_event=None):
     d = Path(d)
     started = time.monotonic()
+    now = time.time_ns() // 1_000_000
+    trace = {"started_ms": now, "events": []}
+
+    def begin(m):
+        pending = m.pop("pending_timing", {})
+        trace.update(pending)
+        if not re.fullmatch(r"[0-9a-f]{32}", str(m.get("build_id"))) or m.get("elapsed_ms") is not None:
+            m["build_id"] = uuid.uuid4().hex
+        trace.update(build_id=m["build_id"], repo_ms=m.get("repo_ms"), fresh=m.get("fresh", False),
+                     retry=bool(m.get("retry")), refresh=bool(m.get("refresh")), pr_mode=bool(m.get("pr")))
+        m.update(elapsed_ms=None, total_ms=None)
+
+    before = cw_store.update_meta(d, begin)
+    with _TRACE_LOCK:
+        _TRACES[str(d)] = trace
     status = "failed"
     _metric("build", d, status="running")
     try:
@@ -2803,8 +2860,26 @@ def run(d, on_event=None):
         return status
     finally:
         elapsed = round((time.monotonic() - started) * 1000)
-        _metric("build", d, status=status, elapsed_ms=elapsed)
-        cw_store.update_meta(d, lambda m: m.update(elapsed_ms=elapsed))
+        received = trace.get("received_ms")
+        total = max(elapsed, now - received + elapsed) if isinstance(received, int) else None
+        _metric("build", d, status=status, elapsed_ms=elapsed, total_ms=total)
+        with _TRACE_LOCK:
+            _TRACES.pop(str(d), None)
+        after = cw_store.update_meta(d, lambda m: m.update(elapsed_ms=elapsed, total_ms=total))
+        old, new = before.get("lifetime", {}), after.get("lifetime", {})
+        usage = {k: (new.get(k) or 0) - (old.get(k) or 0)
+                 for k in ("input", "output", "cache_read", "cache_write", "cost_usd")}
+        if new.get("cost_usd") is None or trace.get("unpriced_calls"):
+            usage["cost_usd"] = None
+        trace.update(status=status, elapsed_ms=elapsed, total_ms=total, route=after.get("route"),
+                     batches=after.get("batches"), usage=usage)
+        if status == "done":
+            with contextlib.suppress(TypeError, AttributeError, ValueError):
+                trace["coverage"] = _coverage(d)
+        try:
+            _save_trace(d, trace)
+        except OSError:
+            print("Could not save walkthrough timing history", file=sys.stderr)
 
 
 def _run(d, on_event=None):
@@ -2816,12 +2891,29 @@ def _run(d, on_event=None):
         config = cw_store.load_config()
         meta = cw_store.read_meta(d) or {}
 
-        hint_thread = threading.Thread(target=_apply_ticket_hint, args=(d, meta, renderer), daemon=True)
+        settings = ("max_concurrency", "visual_workers", "initial_visual_groups", "timeout_s",
+                    "max_conversation_tokens", "small_diff_lines", "batch_max_lines", "batch_max_count",
+                    "batch_max_tokens", "batch_max_chars")
+        _metric("settings", d, **{k: config.get(k) for k in settings})
+
+        def ticket(ticket_meta):
+            start = time.monotonic()
+            try:
+                _apply_ticket_hint(d, ticket_meta, renderer)
+            finally:
+                _metric("ticket_hint", d, duration_ms=round((time.monotonic() - start) * 1000))
+
+        hint_thread = threading.Thread(target=ticket, args=(meta,), daemon=True)
         hint_thread.start()
 
         head_dir = d / "head"
-        if not head_dir.exists():
-            add_worktree(meta["repo"], meta["head"], head_dir, symlinks=False)
+        checkout = time.monotonic()
+        existing = head_dir.exists()
+        try:
+            if not existing:
+                add_worktree(meta["repo"], meta["head"], head_dir, symlinks=False)
+        finally:
+            _metric("checkout", d, reused=existing, duration_ms=round((time.monotonic() - checkout) * 1000))
 
         if meta.get("refresh") and (d / "analysis.json").exists():
             meta = cw_store.update_meta(d, lambda m: m.update({"refresh": False}))
@@ -2855,6 +2947,8 @@ def _run(d, on_event=None):
         meta = cw_store.update_meta(d, lambda m: m.update({"step_keys": step_keys}))
         build = {"mode": "incremental" if inc else "full", "hunks": hunk_count,
                  "changed": len(inc["added"]) if inc else hunk_count}
+
+        _metric("plan", d, **build)
 
         def start_build(m):
             m["build"] = build
