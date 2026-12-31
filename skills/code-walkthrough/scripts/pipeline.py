@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One driver for the steps after the analysis: gate, graphs, links, walkthrough, state and
-render. Runs each existing script as a subprocess with the same argv docs/demo/build.sh already
-exercises in CI, so behaviour and flags match what CI runs, not a parallel in-process path.
+render. Uses the same state and asset helpers as their standalone CLIs, avoiding two interpreter
+startups on each live page update.
 
 Usage:
   pipeline.py early --dir D --repo R --base B --head H
@@ -37,6 +37,8 @@ SKILL_DIR = SCRIPTS_DIR.parent
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 import cw_store  # noqa: E402
+import state  # noqa: E402
+import splice_assets  # noqa: E402
 import fanout  # noqa: E402  in-process merge, per the phase 2 import convention (section 0)
 
 
@@ -110,6 +112,19 @@ def _import_page_notes(d, state_path):
         ["import", "--state", str(state_path), "--file", str(notes_path),
          "--replace-local-drafts"],
     )
+
+
+def _write_state(path, analysis, diff_text, links=None, prior=None):
+    previous = json.loads(prior.read_text()) if prior and prior.exists() else None
+    data = state.build(analysis, diff_text, links, previous)
+    path.write_text(json.dumps(data, indent=2))
+
+
+def _splice(page):
+    _, error = splice_assets.splice(page, SKILL_DIR)
+    if error:
+        print(error, file=sys.stderr)
+    return not error
 
 
 def cmd_early(args):
@@ -188,15 +203,9 @@ def cmd_prepare(args):
         return 1
 
     state_path = d / "state.json"
-    state_cmd = ["--analysis", str(analysis_path), "--diff", str(raw_diff), "--out", str(state_path)]
-    if links_data.get("repo_url"):
-        state_cmd += ["--links", str(links_path)]
-    if args.prior and state_path.exists():
-        state_cmd += ["--prior", str(state_path)]
-    if not _run_ok("state.py", state_cmd):
-        return 1
-
     analysis = json.loads(analysis_path.read_text())
+    _write_state(state_path, analysis, raw_diff.read_text(errors="replace"),
+                 links_data if links_data.get("repo_url") else None, state_path if args.prior else None)
     if not (analysis.get("verdict") or "").strip():
         print("warning: verdict is blank")
     (d / "pipeline.json").write_text(json.dumps({"explain": args.explain, "links_ok": links_ok},
@@ -263,9 +272,7 @@ def cmd_render(args):
     if gate.returncode != 0:
         return 1
 
-    splice = run("splice_assets.py", str(page), "--skill", str(SKILL_DIR), capture=True)
-    if splice.returncode != 0:
-        sys.stderr.write(splice.stderr or splice.stdout)
+    if not _splice(page):
         return 1
 
     print(str(page))
@@ -321,13 +328,7 @@ def cmd_partial(args):
         return 1
 
     state_path = partial_dir / "state.json"
-    state_cmd = ["--analysis", str(analysis_partial_path), "--diff", str(raw_diff),
-                 "--out", str(state_path)]
-    prior_state = d / "state.json"
-    if prior_state.exists():
-        state_cmd += ["--prior", str(prior_state)]
-    if not _run_ok("state.py", state_cmd):
-        return 1
+    _write_state(state_path, merged, diff_text, prior=d / "state.json")
 
     if not _import_page_notes(d, state_path):
         return 1
@@ -348,9 +349,7 @@ def cmd_partial(args):
     tmp_page = d / "partial.html.tmp"
     if not _run_to_file("render.py", render_cmd, tmp_page):
         return 1
-    splice = run("splice_assets.py", str(tmp_page), "--skill", str(SKILL_DIR), capture=True)
-    if splice.returncode != 0:
-        sys.stderr.write(splice.stderr or splice.stdout)
+    if not _splice(tmp_page):
         return 1
 
     final_page = d / "partial.html"

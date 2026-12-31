@@ -1438,7 +1438,10 @@ def _run_visuals(d, meta, config, on_event, force=False, prior=None):
         large = meta.get("route") == "fanout"
         base_prompt = ((SKILL_DIR / "prompts" / "visuals.md").read_text()
                          + DELIVERY_SUFFIX.format(tool="submit_visuals") + "\n\n")
-        system_prompt = base_prompt + _visuals_shared_text(d, meta, analysis, symdelta)
+        # On large builds only the overview consumes the full PR context.
+        system_prompt = base_prompt
+        if not large:
+            system_prompt += _visuals_shared_text(d, meta, analysis, symdelta)
         tools, handlers = read_tools(d)
         tools = tools + [_visuals_submit_tool(need_calls)]
         ctx = visuals.diff_ctx((d / "raw.diff").read_text(errors="replace"), symdelta)
@@ -1466,7 +1469,9 @@ def _run_visuals(d, meta, config, on_event, force=False, prior=None):
                     "overview": analysis.get("overview"), "groups": analysis.get("groups"),
                     "roles": {f["path"]: f.get("role") for f in analysis.get("files", [])}
                 }, ensure_ascii=False))
-            elif large and name == "overview" and need_calls:
+            elif large and name == "overview":
+                prompt += _visuals_shared_text(d, meta, analysis, symdelta)
+            if large and name == "overview" and need_calls:
                 refs = {path: list(dict.fromkeys(re.findall(r"[A-Za-z_]\w*", text[:8000])))[:32]
                         for path, text in ctx["text"].items()}
                 prompt += "\nCandidate identifiers per file (verify edges):\n" + _visual_data(json.dumps(refs)[:12000])
@@ -2723,8 +2728,11 @@ def run(d, on_event=None):
         if meta.get("refresh") and (d / "analysis.json").exists():
             meta = cw_store.update_meta(d, lambda m: m.update({"refresh": False}))
             renderer.wait_idle(timeout=60)
+            glossary = _start_glossary(d, meta, config, on_event)
+            aux_threads.append(glossary)
             _run_visuals(d, meta, config, on_event)
-            _run_glossary(d, meta, config, on_event)
+            glossary.join()
+            renderer.wait_idle()
             hint_thread.join(timeout=20)
             final_ok = _final_build(d, meta, config, on_event)
             return "done" if final_ok else "failed"

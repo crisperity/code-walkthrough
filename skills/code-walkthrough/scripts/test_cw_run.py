@@ -1522,6 +1522,10 @@ def test_glossary_step_runs_in_parallel_with_visuals_and_a_failure_leaves_the_ru
             monkeypatch.setattr(cw_run, "_run_glossary", fake("glossary"))
             monkeypatch.setattr(cw_run, "_final_build", lambda *a, **k: True)
             assert cw_run.run(d) == "done"
+            assert sorted(reached) == ["glossary", "visuals"]
+            reached.clear()
+            cw_store.update_meta(d, lambda m: m.update(refresh=True))
+            assert cw_run.run(d) == "done"
         assert sorted(reached) == ["glossary", "visuals"]
         assert "glossary" in cw_run.STEPS
 
